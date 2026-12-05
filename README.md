@@ -1,6 +1,6 @@
 # hermes-weixin-gateway
 
-[![CI](https://github.com/zjy710644507-boop/hermes-weixin-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/zjy710644507-boop/hermes-weixin-gateway/actions/workflows/ci.yml)
+[![CI](https://github.com/sanjiayi314/hermes-weixin-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/sanjiayi314/hermes-weixin-gateway/actions/workflows/ci.yml)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-2ea44f)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -74,7 +74,7 @@ sudo apt-get update && sudo apt-get install -y \
 **Linux（桥接 venv 需加 `--system-site-packages` 以复用系统的 `python3-pyatspi`）：**
 
 ```bash
-git clone https://github.com/zjy710644507-boop/hermes-weixin-gateway.git /opt/wechat-hermes
+git clone https://github.com/sanjiayi314/hermes-weixin-gateway.git /opt/wechat-hermes
 cd /opt/wechat-hermes
 
 # 桥接独立 venv
@@ -88,7 +88,7 @@ python3 -m venv --system-site-packages .venv
 **Windows 桌面（UIA 驱动）：**
 
 ```powershell
-git clone https://github.com/zjy710644507-boop/hermes-weixin-gateway.git
+git clone https://github.com/sanjiayi314/hermes-weixin-gateway.git
 cd hermes-weixin-gateway
 python -m venv .venv
 .venv\Scripts\Activate.ps1
