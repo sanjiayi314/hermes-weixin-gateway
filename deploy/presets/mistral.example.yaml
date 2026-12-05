@@ -1,0 +1,16 @@
+# /preset 模板：Mistral 主模型 + Vertex Gemini 兜底
+#
+# 用法：复制到 VPS 的 ~/.hermes/presets/mistral.yaml，然后在管理员私聊里发 /preset mistral
+# provider 名必须和 Hermes 内置 provider 或 ~/.hermes/config.yaml 里 custom_providers[].name 一致。
+# API Key 放 ~/.hermes/.env（例如 MISTRAL_API_KEY=...），绝不要写进预设文件。
+
+model:
+  provider: mistral
+  default: mistral-large-latest
+
+fallback_providers:
+  - provider: vertex
+    model: google/gemini-2.5-flash
+
+agent:
+  reasoning_effort: medium

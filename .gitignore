@@ -1,0 +1,44 @@
+# 本地/线上真实配置与备份（含 token、管理员昵称与头像哈希）
+config.json
+config.json.bak_*
+*.bak_*
+*.bak
+.env
+*.env
+dashboard_password
+*.key
+*.pem
+*vertex*.json
+deploy/presets/*.yaml
+!deploy/presets/*.example.yaml
+
+# 运行时状态、归档数据库、二维码与日志
+*.log
+logs/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+avatar_nick_cache.json
+bridge_heartbeat.json
+health.json
+wechat_gateway_state.json
+wx_login_qr*.png
+wx_qr*.png
+wx_screen*.png
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# 旧方案、本地个人脚本与实验原型
+AstrBot/
+ipc/
+ipc_test/
+experimental/
+start_all.bat
+open_2_wechat.bat
+keep_session_unlocked.bat
+ipc_waiter.py

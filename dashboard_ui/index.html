@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<script nonce="__CSP_NONCE__">
+try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")document.querySelector('meta[name="color-scheme"]').content=v;}catch{}
+</script>
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>哈基米 Console</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/styles.css">
+<script nonce="__CSP_NONCE__" src="/static/app.js" defer></script>
+</head>
+<body>
+
+<div id="login" class="login" hidden>
+  <form id="loginForm" class="login-card" autocomplete="on">
+    <p class="brand-mark" aria-hidden="true">哈</p>
+    <h1 class="login-title">哈基米 Console</h1>
+    <p class="muted">微信 Agent 网关管理面板，请输入面板密码。</p>
+    <label class="field">
+      <span>面板密码</span>
+      <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="1024">
+    </label>
+    <p id="loginError" class="form-error" role="alert"></p>
+    <button id="loginSubmit" class="btn primary block" type="submit">登录</button>
+    <p class="muted small">密码位于 <code>~/.hermes/dashboard_password</code> 或 config.json 的 dashboard.password。</p>
+  </form>
+</div>
+
+<div id="app" class="shell" hidden>
+  <header class="topbar">
+    <button id="navToggle" class="btn icon-btn" type="button" aria-controls="sidebar" aria-expanded="false">菜单</button>
+    <span class="topbar-brand">哈基米 Console</span>
+  </header>
+
+  <nav id="sidebar" class="sidebar" aria-label="主导航">
+    <div class="masthead">
+      <span class="brand-mark" aria-hidden="true">哈</span>
+      <div>
+        <p class="brand-name">哈基米 Console</p>
+        <p id="brandSub" class="muted small">WeChat Agent Gateway</p>
+      </div>
+    </div>
+    <ul class="nav-list">
+      <li><a href="#overview" data-nav="overview">总览与监控</a></li>
+      <li><a href="#archive" data-nav="archive">群聊记录搜索</a></li>
+      <li><a href="#models" data-nav="models">模型与预设</a></li>
+      <li><a href="#docs" data-nav="docs">记忆与人设</a></li>
+      <li><a href="#cron" data-nav="cron">定时任务与设置</a></li>
+      <li><a href="#logs" data-nav="logs">运行日志</a></li>
+    </ul>
+    <div class="sidebar-foot">
+      <p id="hostInfo" class="muted small num"></p>
+      <button id="logoutBtn" class="btn block" type="button">退出登录</button>
+    </div>
+  </nav>
+
+  <main id="main" class="main">
+
+    <!-- 1. 总览与监控 -->
+    <section id="sec-overview" class="section" data-section="overview" aria-labelledby="h-overview" hidden>
+      <div class="section-head">
+        <h1 id="h-overview">总览与监控</h1>
+        <div class="head-actions">
+          <span id="ovUpdated" class="muted small num"></span>
+          <button id="ovRefresh" class="btn" type="button">刷新</button>
+        </div>
+      </div>
+
+      <div id="qrCard" class="card qr-card" hidden>
+        <div>
+          <h2>微信需要重新扫码登录</h2>
+          <p id="qrDetail" class="muted"></p>
+          <p class="muted small">点击二维码放大，用管理员手机微信扫码。</p>
+        </div>
+        <button id="qrOpen" class="qr-thumb" type="button" aria-label="放大登录二维码">
+          <img id="qrThumb" alt="微信登录二维码">
+        </button>
+      </div>
+
+      <ul id="statusPills" class="pills" aria-label="运行状态"></ul>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>运行中的轮次</h2>
+          <ul id="runningList" class="list"></ul>
+        </div>
+        <div class="card">
+          <h2>已连接会话</h2>
+          <ul id="groupList" class="list"></ul>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2 id="h-sessions">短期会话</h2></div>
+        <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="h-sessions">
+          <table id="sessionsTable" class="rtable">
+            <thead><tr><th scope="col">会话</th><th scope="col">类型</th><th scope="col">消息数</th><th scope="col">状态</th><th scope="col">最近消息</th><th scope="col">操作</th></tr></thead>
+            <tbody id="sessionsBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>群成员头像哈希</h2>
+          <p class="muted small">管理员换头像后，用这里的值更新 config.json 的 admin_avatar_hashes。</p>
+          <ul id="avatarList" class="list"></ul>
+        </div>
+        <div class="card">
+          <h2>兼容补丁</h2>
+          <ul id="compatList" class="list"></ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. 群聊记录搜索 -->
+    <section id="sec-archive" class="section" data-section="archive" aria-labelledby="h-archive" hidden>
+      <div class="section-head"><h1 id="h-archive">群聊记录搜索</h1></div>
+      <form id="searchForm" class="card form-grid">
+        <label class="field"><span>群聊</span><select id="sGroup"><option value="">全部群聊</option></select></label>
+        <label class="field"><span>关键词</span><input id="sQuery" type="search" maxlength="200" placeholder="空格分隔多个词"></label>
+        <label class="field"><span>发言人</span><input id="sSender" type="text" maxlength="64"></label>
+        <label class="field"><span>最近天数</span><input id="sDays" type="number" min="0" step="any" inputmode="decimal"></label>
+        <label class="field"><span>开始日期</span><input id="sSince" type="date"></label>
+        <label class="field"><span>结束日期</span><input id="sUntil" type="date"></label>
+        <div class="form-actions">
+          <button class="btn primary" type="submit">搜索</button>
+          <button class="btn" type="reset">清空条件</button>
+        </div>
+      </form>
+      <div class="card">
+        <div class="card-head"><h2 id="h-results">搜索结果</h2><span id="sSummary" class="muted small num"></span></div>
+        <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="h-results">
+          <table id="archiveTable" class="rtable">
+            <thead><tr><th scope="col">时间</th><th scope="col">群聊</th><th scope="col">发言人</th><th scope="col">内容</th><th scope="col">操作</th></tr></thead>
+            <tbody id="archiveBody"></tbody>
+          </table>
+        </div>
+        <div class="pager">
+          <button id="sPrev" class="btn" type="button" disabled>上一页</button>
+          <span id="sPage" class="muted small num"></span>
+          <button id="sNext" class="btn" type="button" disabled>下一页</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. 模型与预设 -->
+    <section id="sec-models" class="section" data-section="models" aria-labelledby="h-models" hidden>
+      <div class="section-head"><h1 id="h-models">模型与预设</h1></div>
+      <div class="grid-2">
+        <div class="card">
+          <h2>当前默认模型</h2>
+          <dl id="modelInfo" class="kv"></dl>
+          <form id="modelForm" class="stack">
+            <label class="field"><span>切换模型</span>
+              <input id="mModel" type="text" list="modelOptions" maxlength="200" placeholder="如 hydrogen 或 google/gemini-2.5-pro" autocomplete="off">
+            </label>
+            <datalist id="modelOptions"></datalist>
+            <label class="field"><span>思考强度</span>
+              <select id="mEffort">
+                <option value="">保持不变</option>
+                <option value="default">default</option>
+                <option value="off">off</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+                <option value="xhigh">xhigh</option>
+              </select>
+            </label>
+            <div class="form-actions"><button class="btn primary" type="submit">应用</button></div>
+          </form>
+        </div>
+        <div class="card">
+          <h2>一键预设</h2>
+          <p class="muted small">读取 ~/.hermes/presets/*.yaml，应用后立即写入 config.yaml。</p>
+          <div id="presetList" class="chips"></div>
+          <h2>备用模型链</h2>
+          <ol id="fallbackList" class="list"></ol>
+          <h2>最近实际路由</h2>
+          <p id="lastRoute" class="mono small"></p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. 记忆与人设 -->
+    <section id="sec-docs" class="section" data-section="docs" aria-labelledby="h-docs" hidden>
+      <div class="section-head"><h1 id="h-docs">记忆与人设</h1></div>
+      <div class="card">
+        <div id="docTabs" class="tabs" role="tablist" aria-label="文档">
+          <button id="tab-soul" role="tab" type="button" data-doc="soul" aria-selected="true" aria-controls="docPanel">SOUL.md</button>
+          <button id="tab-memory" role="tab" type="button" data-doc="memory" aria-selected="false" aria-controls="docPanel" tabindex="-1">MEMORY.md</button>
+          <button id="tab-user" role="tab" type="button" data-doc="user" aria-selected="false" aria-controls="docPanel" tabindex="-1">USER.md</button>
+        </div>
+        <div id="docPanel" class="doc-panel" role="tabpanel" aria-labelledby="tab-soul">
+          <div class="doc-meta">
+            <span id="docStatus" class="badge"></span>
+            <span id="docCounter" class="muted small num"></span>
+          </div>
+          <textarea id="docEditor" class="editor" spellcheck="false" aria-label="文档内容"></textarea>
+          <div class="form-actions">
+            <button id="docReload" class="btn" type="button">重新加载</button>
+            <button id="docSave" class="btn primary" type="button">保存</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. 定时任务与设置 -->
+    <section id="sec-cron" class="section" data-section="cron" aria-labelledby="h-cron-sec" hidden>
+      <div class="section-head"><h1 id="h-cron-sec">定时任务与设置</h1></div>
+      <div class="card">
+        <div class="card-head">
+          <h2 id="h-cron">定时任务</h2>
+          <button id="cronTick" class="btn primary" type="button">立即巡检</button>
+        </div>
+        <dl id="cronStatus" class="kv kv-inline"></dl>
+        <p id="cronNote" class="muted small"></p>
+        <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="h-cron">
+          <table id="cronTable" class="rtable">
+            <thead><tr><th scope="col">名称</th><th scope="col">计划</th><th scope="col">状态</th><th scope="col">下次运行</th><th scope="col">上次结果</th><th scope="col">操作</th></tr></thead>
+            <tbody id="cronBody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <h2>群聊自动插话</h2>
+          <form id="arForm" class="stack">
+            <label class="check"><input id="arEnable" type="checkbox"> <span>启用无 @ 自动插话（强制只读工具集）</span></label>
+            <label class="field"><span>冷却时间（秒）</span><input id="arCooldown" type="number" min="0" max="86400" step="any" required></label>
+            <label class="field"><span>最少新消息数</span><input id="arMin" type="number" min="0" max="500" step="1" required></label>
+            <label class="field"><span>插话概率（0 到 1）</span><input id="arProb" type="number" min="0" max="1" step="0.01" required></label>
+            <div class="form-actions"><button class="btn primary" type="submit">保存</button></div>
+          </form>
+        </div>
+        <div class="card">
+          <h2 id="h-theme">外观主题</h2>
+          <div id="themeGroup" class="segmented" role="radiogroup" aria-labelledby="h-theme">
+            <label><input type="radio" name="theme" value="system"> <span id="themeSystemLabel">跟随系统</span></label>
+            <label><input type="radio" name="theme" value="light"> <span>浅色</span></label>
+            <label><input type="radio" name="theme" value="dark"> <span>深色</span></label>
+          </div>
+          <h2>防封与限流（只读）</h2>
+          <p class="muted small">来自 config.json，修改后需重启服务生效。</p>
+          <div id="configSummary"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. 运行日志 -->
+    <section id="sec-logs" class="section" data-section="logs" aria-labelledby="h-logs" hidden>
+      <div class="section-head"><h1 id="h-logs">运行日志</h1></div>
+      <div class="card">
+        <div class="toolbar">
+          <div id="logTabs" class="tabs" role="tablist" aria-label="日志来源">
+            <button role="tab" type="button" data-log="gateway" aria-selected="true">Gateway</button>
+            <button role="tab" type="button" data-log="bridge" aria-selected="false" tabindex="-1">Bridge</button>
+          </div>
+          <label class="field inline"><span>行数</span>
+            <select id="logLines"><option>100</option><option selected>150</option><option>300</option><option>500</option></select>
+          </label>
+          <label class="check"><input id="logAuto" type="checkbox"> <span>每 5 秒自动刷新</span></label>
+          <button id="logRefresh" class="btn" type="button">刷新</button>
+          <button id="logCopy" class="btn" type="button">复制</button>
+        </div>
+        <p id="logMeta" class="muted small"></p>
+        <pre id="logView" class="logview" tabindex="0" aria-label="日志内容"></pre>
+      </div>
+    </section>
+  </main>
+</div>
+
+<dialog id="contextDialog" class="dialog wide" closedby="any" aria-labelledby="contextTitle">
+  <div class="dialog-head">
+    <h2 id="contextTitle">消息上下文</h2>
+    <button class="btn" type="button" data-close>关闭</button>
+  </div>
+  <p id="contextMeta" class="muted small"></p>
+  <ol id="contextList" class="context-list"></ol>
+</dialog>
+
+<dialog id="qrDialog" class="dialog" closedby="any" aria-labelledby="qrTitle">
+  <div class="dialog-head">
+    <h2 id="qrTitle">微信登录二维码</h2>
+    <button class="btn" type="button" data-close>关闭</button>
+  </div>
+  <img id="qrLarge" class="qr-large" alt="微信登录二维码（放大）">
+</dialog>
+
+<dialog id="confirmDialog" class="dialog" closedby="any" aria-labelledby="confirmTitle">
+  <h2 id="confirmTitle">确认操作</h2>
+  <p id="confirmText"></p>
+  <div class="form-actions">
+    <button id="confirmCancel" class="btn" type="button" data-close>取消</button>
+    <button id="confirmOk" class="btn danger" type="button">确认</button>
+  </div>
+</dialog>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

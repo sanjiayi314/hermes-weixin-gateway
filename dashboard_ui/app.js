@@ -1,0 +1,1094 @@
+// 哈基米 Console 前端：零构建、零依赖。
+// 安全约定：所有动态内容一律 document.createElement + textContent / Text 节点构造，
+// 本文件不使用任何会把字符串当作 HTML 或代码解析的 API。
+"use strict";
+
+(() => {
+  const $ = (sel) => document.querySelector(sel);
+  const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+  const SECTIONS = ["overview", "archive", "models", "docs", "cron", "logs"];
+  const MAX_DOC_BYTES = 262144;
+  const DOC_NAMES = { soul: "SOUL.md", memory: "MEMORY.md", user: "USER.md" };
+
+  const state = {
+    csrf: "",
+    authed: false,
+    section: "overview",
+    host: "",
+    port: 0,
+    timers: { overview: 0, logs: 0 },
+    search: { params: null, offset: 0, limit: 30, total: 0, terms: [] },
+    doc: { key: "soul", mtime: null, original: "", exists: false, loaded: false },
+    log: { source: "gateway" },
+    groupsLoaded: false,
+  };
+
+  // ------------------------------------------------------------------
+  // DOM 辅助（只用 textContent / Text 节点）
+  // ------------------------------------------------------------------
+
+  function el(tag, opts = {}, ...children) {
+    const node = document.createElement(tag);
+    if (opts.className) node.className = opts.className;
+    if (opts.text !== undefined && opts.text !== null) node.textContent = String(opts.text);
+    if (opts.attrs) {
+      for (const [k, v] of Object.entries(opts.attrs)) {
+        if (v === null || v === undefined || v === false) continue;
+        node.setAttribute(k, v === true ? "" : String(v));
+      }
+    }
+    if (opts.on) {
+      for (const [type, fn] of Object.entries(opts.on)) node.addEventListener(type, fn);
+    }
+    for (const child of children) {
+      if (child !== null && child !== undefined) node.append(child);   // 字符串会变成 Text 节点
+    }
+    return node;
+  }
+
+  function badge(text, kind = "") {
+    return el("span", { className: kind ? `badge ${kind}` : "badge", text });
+  }
+
+  function emptyItem(text) {
+    return el("li", { className: "empty", text });
+  }
+
+  function emptyRow(colspan, text) {
+    return el("tr", { className: "empty-row" }, el("td", { attrs: { colspan }, text }));
+  }
+
+  function kvList(dl, pairs) {
+    dl.replaceChildren();
+    for (const [k, v] of pairs) {
+      dl.append(el("dt", { text: k }), el("dd", { text: v === null || v === undefined || v === "" ? "—" : v }));
+    }
+  }
+
+  function escapeRegExp(s) {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+
+  // 搜索高亮：split + <mark> 文本节点，绝不拼接 HTML
+  function appendHighlighted(parent, text, terms) {
+    const list = (terms || []).filter(Boolean);
+    if (!list.length) {
+      parent.append(text);
+      return;
+    }
+    const re = new RegExp(`(${list.map(escapeRegExp).join("|")})`, "gi");
+    text.split(re).forEach((part, i) => {
+      if (!part) return;
+      if (i % 2 === 1) parent.append(el("mark", { text: part }));
+      else parent.append(part);
+    });
+  }
+
+  function fmtTime(ts) {
+    if (ts === null || ts === undefined || ts === "") return "—";
+    let d;
+    if (typeof ts === "number") d = new Date(ts * 1000);
+    else d = new Date(String(ts));
+    if (Number.isNaN(d.getTime())) return String(ts);
+    return d.toLocaleString("zh-CN", { hour12: false });
+  }
+
+  function fmtDuration(s) {
+    const n = Math.max(0, Math.floor(Number(s) || 0));
+    const d = Math.floor(n / 86400);
+    const h = Math.floor((n % 86400) / 3600);
+    const m = Math.floor((n % 3600) / 60);
+    if (d) return `${d} 天 ${h} 小时`;
+    if (h) return `${h} 小时 ${m} 分`;
+    if (m) return `${m} 分 ${n % 60} 秒`;
+    return `${n} 秒`;
+  }
+
+  function fmtBytes(n) {
+    const v = Number(n) || 0;
+    if (v >= 1048576) return `${(v / 1048576).toFixed(1)} MB`;
+    if (v >= 1024) return `${(v / 1024).toFixed(1)} KB`;
+    return `${v} B`;
+  }
+
+  let toastTimer = 0;
+  function toast(msg, kind = "info") {
+    const t = $("#toast");
+    t.textContent = String(msg);
+    t.className = kind === "error" ? "toast error" : "toast";
+    t.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { t.hidden = true; }, kind === "error" ? 6000 : 3500);
+  }
+
+  // ------------------------------------------------------------------
+  // API
+  // ------------------------------------------------------------------
+
+  class ApiError extends Error {
+    constructor(status, message) {
+      super(message);
+      this.status = status;
+    }
+  }
+
+  async function api(path, { method = "GET", body, query } = {}) {
+    let url = path;
+    if (query) {
+      const q = new URLSearchParams();
+      for (const [k, v] of Object.entries(query)) {
+        if (v !== "" && v !== null && v !== undefined) q.set(k, String(v));
+      }
+      const s = q.toString();
+      if (s) url += `?${s}`;
+    }
+    const headers = { Accept: "application/json" };
+    const init = { method, headers, credentials: "same-origin", cache: "no-store" };
+    if (method !== "GET") {
+      headers["X-CSRF-Token"] = state.csrf;
+      if (body !== undefined) {
+        headers["Content-Type"] = "application/json";
+        init.body = JSON.stringify(body);
+      }
+    }
+    let resp;
+    try {
+      resp = await fetch(url, init);
+    } catch {
+      throw new ApiError(0, "网络错误：无法连接面板服务");
+    }
+    let data = null;
+    try { data = await resp.json(); } catch { data = null; }
+    if (resp.status === 401 && path !== "/api/login") {
+      showLogin("登录已过期，请重新登录");
+      throw new ApiError(401, "登录已过期");
+    }
+    if (!resp.ok || !data || data.ok === false) {
+      throw new ApiError(resp.status, (data && data.error) || `请求失败（HTTP ${resp.status}）`);
+    }
+    return data;
+  }
+
+  function reportError(err) {
+    if (err && err.status === 401) return;   // 已切回登录页
+    toast(err && err.message ? err.message : String(err), "error");
+  }
+
+  // ------------------------------------------------------------------
+  // 对话框（原生 <dialog closedby="any"> + Safari 兜底）
+  // ------------------------------------------------------------------
+
+  function setupDialog(dialog) {
+    if (!('closedBy' in HTMLDialogElement.prototype)) {
+      dialog.addEventListener('click', (event) => {
+        if (event.target !== dialog) return;
+        const r = dialog.getBoundingClientRect();
+        if (r.top <= event.clientY && event.clientY <= r.top + r.height &&
+            r.left <= event.clientX && event.clientX <= r.left + r.width) return;
+        dialog.close();
+      });
+    }
+    for (const btn of dialog.querySelectorAll("[data-close]")) {
+      btn.addEventListener("click", () => dialog.close());
+    }
+  }
+
+  function confirmAction(text, okLabel = "确认") {
+    const dialog = $("#confirmDialog");
+    const ok = $("#confirmOk");
+    $("#confirmText").textContent = text;
+    ok.textContent = okLabel;
+    return new Promise((resolve) => {
+      const onOk = () => dialog.close("ok");
+      ok.addEventListener("click", onOk);
+      dialog.addEventListener("close", () => {
+        ok.removeEventListener("click", onOk);
+        resolve(dialog.returnValue === "ok");
+      }, { once: true });
+      dialog.returnValue = "";
+      dialog.showModal();
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // 主题（dark-mode-toggle）
+  // ------------------------------------------------------------------
+
+  const schemeMeta = document.querySelector('meta[name="color-scheme"]');
+  const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
+
+  function storedScheme() {
+    try {
+      const v = localStorage.getItem("color-scheme");
+      return v === "light" || v === "dark" ? v : "system";
+    } catch {
+      return "system";
+    }
+  }
+
+  function syncThemeUI(choice) {
+    for (const r of $$('input[name="theme"]')) r.checked = r.value === choice;
+    $("#themeSystemLabel").textContent = `跟随系统（当前：${darkQuery.matches ? "深色" : "浅色"}）`;
+  }
+
+  function applyScheme(choice) {
+    schemeMeta.content = choice === "light" || choice === "dark" ? choice : "light dark";
+    syncThemeUI(choice);
+  }
+
+  function setupTheme() {
+    for (const r of $$('input[name="theme"]')) {
+      r.addEventListener("change", () => {
+        if (!r.checked) return;
+        try {
+          if (r.value === "system") localStorage.removeItem("color-scheme");
+          else localStorage.setItem("color-scheme", r.value);
+        } catch { /* 隐私模式下 localStorage 不可用：只对本页生效 */ }
+        applyScheme(r.value);
+      });
+    }
+    window.addEventListener("storage", (event) => {
+      if (event.key === "color-scheme" || event.key === null) applyScheme(storedScheme());
+    });
+    // 系统主题变化只更新标签文字，绝不删除用户已保存的偏好
+    darkQuery.addEventListener("change", () => syncThemeUI(storedScheme()));
+    applyScheme(storedScheme());
+  }
+
+  // ------------------------------------------------------------------
+  // 登录 / 登出
+  // ------------------------------------------------------------------
+
+  function stopTimers() {
+    clearInterval(state.timers.overview);
+    clearInterval(state.timers.logs);
+    state.timers.overview = 0;
+    state.timers.logs = 0;
+  }
+
+  function showLogin(message = "") {
+    state.authed = false;
+    state.csrf = "";
+    stopTimers();
+    $("#app").hidden = true;
+    $("#login").hidden = false;
+    $("#loginError").textContent = message;
+    const pw = $("#password");
+    pw.value = "";
+    pw.focus();
+  }
+
+  function showApp() {
+    state.authed = true;
+    $("#login").hidden = true;
+    $("#app").hidden = false;
+    $("#hostInfo").textContent = state.host ? `${state.host}:${state.port}` : "";
+    route();
+  }
+
+  async function checkAuth() {
+    try {
+      const s = await api("/api/auth/status");
+      state.host = s.host || "";
+      state.port = s.port || 0;
+      if (Array.isArray(s.bot_names) && s.bot_names.length) {
+        $("#brandSub").textContent = `${s.bot_names.join(" / ")} · WeChat Agent`;
+      }
+      if (s.authenticated) {
+        state.csrf = s.csrf_token || "";
+        showApp();
+      } else {
+        showLogin();
+      }
+    } catch (err) {
+      showLogin(err.message);
+    }
+  }
+
+  function setupAuth() {
+    $("#loginForm").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const pw = $("#password");
+      const btn = $("#loginSubmit");
+      $("#loginError").textContent = "";
+      btn.disabled = true;
+      try {
+        const res = await api("/api/login", { method: "POST", body: { password: pw.value } });
+        state.csrf = res.csrf_token || "";
+        pw.value = "";
+        await checkAuth();
+      } catch (err) {
+        $("#loginError").textContent = err.message;
+        pw.select();
+      } finally {
+        btn.disabled = false;
+      }
+    });
+    $("#logoutBtn").addEventListener("click", async () => {
+      if (docDirty() && !(await confirmAction("当前文档有未保存的修改，确定要退出吗？", "退出"))) return;
+      try {
+        await api("/api/logout", { method: "POST", body: {} });
+      } catch (err) {
+        if (err.status !== 401) reportError(err);
+      }
+      state.doc.loaded = false;
+      state.groupsLoaded = false;
+      applyScheme(storedScheme());   // Clear-Site-Data 会清空 localStorage：主题回到跟随系统
+      showLogin();
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // 路由与导航
+  // ------------------------------------------------------------------
+
+  function setDrawer(open) {
+    $("#sidebar").classList.toggle("open", open);
+    $("#navToggle").setAttribute("aria-expanded", String(open));
+  }
+
+  function route() {
+    if (!state.authed) return;
+    let section = location.hash.slice(1);
+    if (!SECTIONS.includes(section)) section = "overview";
+    state.section = section;
+    for (const sec of $$("section[data-section]")) sec.hidden = sec.dataset.section !== section;
+    for (const a of $$("[data-nav]")) {
+      if (a.dataset.nav === section) a.setAttribute("aria-current", "page");
+      else a.removeAttribute("aria-current");
+    }
+    setDrawer(false);
+    stopTimers();
+    const loaders = {
+      overview: enterOverview,
+      archive: enterArchive,
+      models: loadModels,
+      docs: enterDocs,
+      cron: enterCron,
+      logs: enterLogs,
+    };
+    Promise.resolve(loaders[section]()).catch(reportError);
+  }
+
+  function setupNav() {
+    window.addEventListener("hashchange", route);
+    $("#navToggle").addEventListener("click", () => setDrawer(!$("#sidebar").classList.contains("open")));
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && $("#sidebar").classList.contains("open")) setDrawer(false);
+    });
+  }
+
+  function everyWhileVisible(fn, ms) {
+    return setInterval(() => {
+      if (document.visibilityState === "visible") fn().catch(reportError);
+    }, ms);
+  }
+
+  // ------------------------------------------------------------------
+  // 1. 总览与监控
+  // ------------------------------------------------------------------
+
+  function pill(label, value, kind) {
+    return el("li", { className: `pill ${kind || ""}`.trim() }, el("span", { className: "pill-label", text: label }), String(value));
+  }
+
+  function renderOverview(ov) {
+    const gw = ov.gateway || {};
+    const wd = ov.watchdog || {};
+    const health = wd.health;
+    const hb = ov.bridge_heartbeat || {};
+    const cron = ov.cron || {};
+    const arch = ov.archive || {};
+
+    const pills = $("#statusPills");
+    pills.replaceChildren();
+    pills.append(pill("微信桥接", gw.ws_connected ? "已连接" : "未连接", gw.ws_connected ? "ok" : "bad"));
+    if (health) {
+      const st = String(health.state || "?");
+      pills.append(pill("看门狗", st, st === "ok" ? "ok" : (wd.need_scan ? "bad" : "warn")));
+    } else {
+      pills.append(pill("看门狗", "未找到 health.json", ""));
+    }
+    if (typeof hb.age_s === "number") {
+      const age = hb.age_s;
+      pills.append(pill("心跳", `${fmtDuration(age)}前`, age < 90 ? "ok" : (age < 300 ? "warn" : "bad")));
+    } else {
+      pills.append(pill("心跳", "无数据", ""));
+    }
+    if (cron.enabled) {
+      pills.append(pill("定时任务", cron.last_error ? "有错误" : `已运行 ${cron.total_jobs || 0} 个`, cron.last_error ? "warn" : "ok"));
+    } else {
+      pills.append(pill("定时任务", "已关闭", ""));
+    }
+    if (arch.enabled && arch.stats) {
+      pills.append(pill("群归档", `${arch.stats.total_messages} 条 / ${arch.stats.group_count} 群`, "ok"));
+    } else {
+      pills.append(pill("群归档", arch.status || "已禁用", "warn"));
+    }
+    pills.append(pill("运行时长", fmtDuration(gw.uptime_s), ""));
+    pills.append(pill("WS 鉴权", gw.ws_auth_enabled ? "开" : "关", gw.ws_auth_enabled ? "ok" : "warn"));
+
+    // 扫码卡片：看门狗判定掉线且二维码存在时自动出现
+    const qrCard = $("#qrCard");
+    if (wd.need_scan && wd.qr_available) {
+      const src = `/api/qr.png?t=${Date.now()}`;
+      $("#qrThumb").src = src;
+      $("#qrLarge").src = src;
+      $("#qrDetail").textContent = health && health.detail ? String(health.detail) : "";
+      qrCard.hidden = false;
+    } else {
+      qrCard.hidden = true;
+    }
+
+    const running = $("#runningList");
+    running.replaceChildren();
+    const active = Array.isArray(gw.active_sessions) ? gw.active_sessions : [];
+    if (!active.length) running.append(emptyItem("没有正在运行的轮次"));
+    for (const sid of active) {
+      running.append(el("li", {},
+        el("span", { className: "grow mono small", text: sid }),
+        el("button", { className: "btn danger small", text: "停止", attrs: { type: "button" }, on: { click: () => stopSession(sid) } }),
+      ));
+    }
+
+    const groups = $("#groupList");
+    groups.replaceChildren();
+    for (const g of gw.connected_groups || []) {
+      groups.append(el("li", {}, el("span", { className: "grow", text: g.group_name }),
+        el("span", { className: "muted small num", text: `缓存 ${g.cached_messages} 条` })));
+    }
+    for (const p of gw.connected_privates || []) {
+      groups.append(el("li", {}, el("span", { className: "grow", text: p.name }), badge("私聊")));
+    }
+    if (!groups.children.length) groups.append(emptyItem("暂未发现群聊或私聊"));
+
+    const avatars = $("#avatarList");
+    avatars.replaceChildren();
+    const hashes = Object.entries(ov.observed_avatar_hashes || {});
+    if (!hashes.length) avatars.append(emptyItem("暂无观测"));
+    for (const [nick, h] of hashes) {
+      avatars.append(el("li", {}, el("span", { className: "grow", text: nick }), el("code", { text: h })));
+    }
+
+    const compat = $("#compatList");
+    compat.replaceChildren();
+    const entries = Object.entries(ov.compat || {});
+    if (!entries.length) compat.append(emptyItem("hermes_compat 不可用"));
+    for (const [name, st] of entries) {
+      const good = ["ok", "applied", "already_supported"].includes(st);
+      const bad = /^(mismatch|error)/.test(st);
+      compat.append(el("li", {}, el("span", { className: "grow mono small", text: name }), badge(st, good ? "ok" : (bad ? "bad" : ""))));
+    }
+
+    $("#ovUpdated").textContent = `更新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
+  }
+
+  function renderSessions(items) {
+    const body = $("#sessionsBody");
+    body.replaceChildren();
+    if (!items.length) {
+      body.append(emptyRow(6, "暂无短期会话"));
+      return;
+    }
+    for (const it of items) {
+      const actions = el("td", { className: "cell-actions" });
+      if (it.running) {
+        actions.append(el("button", { className: "btn danger small", text: "停止", attrs: { type: "button" },
+          on: { click: () => stopSession(it.session_id) } }));
+      }
+      actions.append(el("button", { className: "btn small", text: "清空", attrs: { type: "button", disabled: it.message_count === 0 },
+        on: { click: () => resetSession(it) } }));
+      body.append(el("tr", {},
+        el("th", { attrs: { scope: "row", title: it.session_id }, text: it.label }),
+        el("td", { text: it.chat_type === "group" ? "群聊" : (it.chat_type === "private" ? "私聊" : it.chat_type) }),
+        el("td", { text: it.message_count }),
+        el("td", {}, it.running ? badge("运行中", "ok") : badge("空闲")),
+        el("td", { className: "cell-text", text: it.last_preview || "—" }),
+        actions,
+      ));
+    }
+  }
+
+  async function loadOverview() {
+    const [ov, sessions] = await Promise.all([api("/api/overview"), api("/api/sessions")]);
+    renderOverview(ov);
+    renderSessions(sessions.items || []);
+    return ov;
+  }
+
+  async function enterOverview() {
+    await loadOverview();
+    // await 期间用户可能已切到别的栏目：只在仍停留在总览时启动轮询
+    if (state.section === "overview" && state.authed && !state.timers.overview) {
+      state.timers.overview = everyWhileVisible(loadOverview, 10000);
+    }
+  }
+
+  async function stopSession(sid) {
+    try {
+      const res = await api("/api/sessions/stop", { method: "POST", body: { session_id: sid } });
+      toast(res.stopped ? "已发送中断信号" : "该会话当前没有运行中的任务");
+      await loadOverview();
+    } catch (err) {
+      reportError(err);
+    }
+  }
+
+  async function resetSession(item) {
+    if (!(await confirmAction(`清空「${item.label}」的短期对话？长期记忆 MEMORY.md / USER.md 不受影响。`, "清空"))) return;
+    try {
+      await api("/api/sessions/reset", { method: "POST", body: { session_id: item.session_id } });
+      toast("已清空短期上下文");
+      await loadOverview();
+    } catch (err) {
+      reportError(err);
+    }
+  }
+
+  function setupOverview() {
+    $("#ovRefresh").addEventListener("click", () => loadOverview().catch(reportError));
+    $("#qrOpen").addEventListener("click", () => $("#qrDialog").showModal());
+  }
+
+  // ------------------------------------------------------------------
+  // 2. 群聊记录搜索
+  // ------------------------------------------------------------------
+
+  async function loadGroups() {
+    const res = await api("/api/archive/groups");
+    const sel = $("#sGroup");
+    const current = sel.value;
+    sel.replaceChildren(el("option", { attrs: { value: "" }, text: "全部群聊" }));
+    for (const g of res.items || []) {
+      const note = g.connected ? "" : " · 未连接";
+      sel.append(el("option", { attrs: { value: g.group_id }, text: `${g.group_name}（${g.message_count} 条）${note}` }));
+    }
+    sel.value = current;
+    state.groupsLoaded = true;
+  }
+
+  async function enterArchive() {
+    if (!state.groupsLoaded) await loadGroups();
+  }
+
+  function messageTags(m) {
+    if (m.is_bot) return el("span", { className: "tag", text: "机器人" });
+    if (m.is_admin) return el("span", { className: "tag", text: "管理员" });
+    return null;
+  }
+
+  function renderSearch(res) {
+    const body = $("#archiveBody");
+    body.replaceChildren();
+    const items = res.items || [];
+    if (!items.length) body.append(emptyRow(5, "没有找到匹配的消息"));
+    for (const m of items) {
+      const content = el("td", { className: "cell-text" });
+      appendHighlighted(content, m.text || (m.has_image ? "[图片]" : ""), state.search.terms);
+      if (m.has_image && m.text && m.text !== "[图片]") content.append(el("span", { className: "tag", text: "附图" }));
+      body.append(el("tr", {},
+        el("th", { attrs: { scope: "row" }, text: fmtTime(m.ts) }),
+        el("td", { text: m.group_name }),
+        el("td", {}, m.sender_name, messageTags(m)),
+        content,
+        el("td", { className: "cell-actions" }, el("button", {
+          className: "btn small", text: "查看上下文", attrs: { type: "button" },
+          on: { click: () => openContext(m).catch(reportError) },
+        })),
+      ));
+    }
+    const s = state.search;
+    s.total = res.total || 0;
+    const from = items.length ? s.offset + 1 : 0;
+    const to = s.offset + items.length;
+    $("#sSummary").textContent = `共 ${s.total} 条`;
+    $("#sPage").textContent = items.length ? `第 ${from}–${to} 条` : "";
+    $("#sPrev").disabled = s.offset <= 0;
+    $("#sNext").disabled = !res.truncated;
+  }
+
+  async function runSearch() {
+    const s = state.search;
+    if (!s.params) return;
+    const res = await api("/api/archive/search", { query: { ...s.params, limit: s.limit, offset: s.offset } });
+    renderSearch(res);
+  }
+
+  async function openContext(m) {
+    const res = await api("/api/archive/context", { query: { group_id: m.group_id, message_id: m.id, before: 8, after: 8 } });
+    const list = $("#contextList");
+    list.replaceChildren();
+    $("#contextMeta").textContent = `${m.group_name} · 命中消息 #${m.id} 前后各 8 条`;
+    let hitNode = null;
+    for (const row of res.items || []) {
+      const hit = row.id === m.id;
+      const body = el("p", { className: "context-body" });
+      appendHighlighted(body, row.text || (row.has_image ? "[图片]" : ""), hit ? state.search.terms : []);
+      const li = el("li", { className: hit ? "hit" : "", attrs: { "aria-current": hit ? "true" : null } },
+        el("div", { className: "context-head" }, el("strong", { text: row.sender_name }), messageTags(row),
+          el("time", { text: fmtTime(row.ts) })),
+        body,
+      );
+      if (hit) hitNode = li;
+      list.append(li);
+    }
+    if (!list.children.length) list.append(emptyItem("这条消息已不在归档中"));
+    const dialog = $("#contextDialog");
+    dialog.showModal();
+    if (hitNode) hitNode.scrollIntoView({ block: "center" });
+  }
+
+  function setupArchive() {
+    $("#searchForm").addEventListener("submit", (event) => {
+      event.preventDefault();
+      const query = $("#sQuery").value.trim();
+      state.search.params = {
+        group_id: $("#sGroup").value,
+        query,
+        sender: $("#sSender").value.trim(),
+        days: $("#sDays").value,
+        since: $("#sSince").value,
+        until: $("#sUntil").value,
+      };
+      state.search.terms = query.split(/\s+/).filter(Boolean);
+      state.search.offset = 0;
+      runSearch().catch(reportError);
+    });
+    $("#searchForm").addEventListener("reset", () => {
+      state.search.params = null;
+      state.search.terms = [];
+      $("#archiveBody").replaceChildren();
+      $("#sSummary").textContent = "";
+      $("#sPage").textContent = "";
+      $("#sPrev").disabled = true;
+      $("#sNext").disabled = true;
+    });
+    $("#sPrev").addEventListener("click", () => {
+      state.search.offset = Math.max(0, state.search.offset - state.search.limit);
+      runSearch().catch(reportError);
+    });
+    $("#sNext").addEventListener("click", () => {
+      state.search.offset += state.search.limit;
+      runSearch().catch(reportError);
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // 3. 模型与预设
+  // ------------------------------------------------------------------
+
+  function modelOptionValue(entry) {
+    const alias = /\(alias: ([^)/]+?)(?: \/[^)]*)?\)/.exec(entry);
+    if (alias) return alias[1].trim();
+    return entry.replace(/^fallback:\s*/, "").replace(/^vertex:\s*/, "").trim();
+  }
+
+  function renderModel(m) {
+    kvList($("#modelInfo"), [
+      ["提供方", m.provider],
+      ["模型", m.model],
+      ["区域", m.region],
+      ["思考强度", m.reasoning_effort],
+    ]);
+    const dl = $("#modelOptions");
+    dl.replaceChildren();
+    for (const entry of m.available_models || []) {
+      dl.append(el("option", { attrs: { value: modelOptionValue(entry) }, text: entry }));
+    }
+    const presets = $("#presetList");
+    presets.replaceChildren();
+    if (!(m.presets || []).length) presets.append(el("p", { className: "empty", text: "暂无预设" }));
+    for (const name of m.presets || []) {
+      presets.append(el("button", { className: "btn", text: name, attrs: { type: "button" }, on: { click: () => applyPreset(name) } }));
+    }
+    const fbs = $("#fallbackList");
+    fbs.replaceChildren();
+    if (!(m.fallback_providers || []).length) fbs.append(emptyItem("未配置备用模型"));
+    for (const fb of m.fallback_providers || []) {
+      const extra = [fb.region, fb.base_url_host].filter(Boolean).join(" · ");
+      fbs.append(el("li", {}, `${fb.provider} / ${fb.model}`, extra ? el("span", { className: "tag", text: extra }) : null));
+    }
+    const rt = m.last_runtime || {};
+    $("#lastRoute").textContent = rt.route || "尚未调用";
+  }
+
+  async function loadModels() {
+    const ov = await api("/api/overview");
+    if (ov.model && !ov.model.error) renderModel(ov.model);
+  }
+
+  async function applyPreset(name) {
+    if (!(await confirmAction(`应用预设「${name}」？会覆盖 config.yaml 中的模型、区域与备用模型链。`, "应用"))) return;
+    try {
+      const res = await api("/api/preset", { method: "POST", body: { name } });
+      renderModel(res.model);
+      toast(`已应用预设 ${res.preset.name}：${res.preset.provider} / ${res.preset.model}`);
+    } catch (err) {
+      reportError(err);
+    }
+  }
+
+  function setupModels() {
+    $("#modelForm").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const model = $("#mModel").value.trim();
+      const effort = $("#mEffort").value;
+      if (!model && !effort) {
+        toast("请填写模型或选择思考强度", "error");
+        return;
+      }
+      const body = {};
+      if (model) body.model = model;
+      if (effort) body.reasoning_effort = effort;
+      try {
+        const res = await api("/api/model", { method: "POST", body });
+        renderModel(res.model);
+        $("#mModel").value = "";
+        $("#mEffort").value = "";
+        toast(`已切换为 ${res.model.provider} / ${res.model.model} [${res.model.reasoning_effort}]`);
+      } catch (err) {
+        reportError(err);
+      }
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // 4. 记忆与人设
+  // ------------------------------------------------------------------
+
+  const encoder = new TextEncoder();
+
+  function docDirty() {
+    return state.doc.loaded && $("#docEditor").value !== state.doc.original;
+  }
+
+  function updateDocMeta() {
+    const value = $("#docEditor").value;
+    const bytes = encoder.encode(value).length;
+    const counter = $("#docCounter");
+    counter.textContent = `${value.length} 字符 · ${bytes} / ${MAX_DOC_BYTES} 字节`;
+    const over = bytes > MAX_DOC_BYTES;
+    counter.classList.toggle("form-error", over);
+    const status = $("#docStatus");
+    if (!state.doc.loaded) {
+      status.textContent = "加载中";
+      status.className = "badge";
+    } else if (docDirty()) {
+      status.textContent = "有未保存的修改";
+      status.className = "badge warn";
+    } else if (!state.doc.exists) {
+      status.textContent = "文件尚不存在（保存后创建）";
+      status.className = "badge";
+    } else {
+      status.textContent = `已保存 · ${fmtTime(state.doc.mtime)}`;
+      status.className = "badge ok";
+    }
+    $("#docSave").disabled = over || !state.doc.loaded || !docDirty();
+  }
+
+  function selectDocTab(key) {
+    for (const tab of $$("#docTabs [role=tab]")) {
+      const on = tab.dataset.doc === key;
+      tab.setAttribute("aria-selected", String(on));
+      tab.tabIndex = on ? 0 : -1;
+      if (on) $("#docPanel").setAttribute("aria-labelledby", tab.id);
+    }
+  }
+
+  async function loadDoc(key) {
+    state.doc.loaded = false;
+    state.doc.key = key;
+    selectDocTab(key);
+    updateDocMeta();
+    const res = await api(`/api/docs/${encodeURIComponent(key)}`);
+    $("#docEditor").value = res.content || "";
+    state.doc = { key, mtime: res.mtime, original: res.content || "", exists: !!res.exists, loaded: true };
+    updateDocMeta();
+  }
+
+  async function enterDocs() {
+    if (!state.doc.loaded) await loadDoc(state.doc.key);
+  }
+
+  async function saveDoc() {
+    const key = state.doc.key;
+    const content = $("#docEditor").value;
+    try {
+      const res = await api(`/api/docs/${encodeURIComponent(key)}`, {
+        method: "PUT", body: { content, base_mtime: state.doc.mtime },
+      });
+      state.doc = { key, mtime: res.mtime, original: content, exists: true, loaded: true };
+      updateDocMeta();
+      toast(res.backup ? `已保存 ${res.filename}，旧版本已备份为 ${res.filename}.bak` : `已创建 ${res.filename}`);
+    } catch (err) {
+      reportError(err);
+    }
+  }
+
+  function setupDocs() {
+    const editor = $("#docEditor");
+    editor.addEventListener("input", updateDocMeta);
+    const tabs = $$("#docTabs [role=tab]");
+    tabs.forEach((tab, i) => {
+      tab.addEventListener("click", async () => {
+        if (tab.dataset.doc === state.doc.key && state.doc.loaded) return;
+        if (docDirty() && !(await confirmAction(`${DOC_NAMES[state.doc.key]} 有未保存的修改，切换后将丢弃。继续？`, "丢弃并切换"))) return;
+        loadDoc(tab.dataset.doc).catch(reportError);
+      });
+      tab.addEventListener("keydown", (event) => {
+        if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+        event.preventDefault();
+        const next = tabs[(i + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
+        next.focus();
+        next.click();
+      });
+    });
+    $("#docSave").addEventListener("click", saveDoc);
+    $("#docReload").addEventListener("click", async () => {
+      if (docDirty() && !(await confirmAction("重新加载会丢弃未保存的修改，继续？", "重新加载"))) return;
+      loadDoc(state.doc.key).catch(reportError);
+    });
+    editor.addEventListener("keydown", (event) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        if (!$("#docSave").disabled) saveDoc();
+      }
+    });
+    window.addEventListener("beforeunload", (event) => {
+      if (docDirty()) event.preventDefault();
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // 5. 定时任务与设置
+  // ------------------------------------------------------------------
+
+  function renderCron(res) {
+    const st = res.status || {};
+    kvList($("#cronStatus"), [
+      ["进程内 ticker", st.enabled ? `开（每 ${st.interval_s}s）` : "关"],
+      ["wechat 平台注册", st.platform_registered ? "是" : "否"],
+      ["上次 tick", fmtTime(st.last_tick_at)],
+      ["上次 / 累计任务", `${st.last_jobs || 0} / ${st.total_jobs || 0}`],
+      ["最近错误", st.last_error || "无"],
+    ]);
+    $("#cronNote").textContent = res.available
+      ? ""
+      : (res.source === "file" ? "本机未加载 Hermes cron 模块：任务列表只读，暂停/删除不可用。" : "本机未安装 Hermes cron 模块，没有可显示的任务。");
+    const body = $("#cronBody");
+    body.replaceChildren();
+    const jobs = res.jobs || [];
+    if (!jobs.length) body.append(emptyRow(6, "暂无定时任务（在管理员私聊里让哈基米创建即可）"));
+    for (const job of jobs) {
+      const last = el("td", { className: "cell-text" }, job.last_status || "—");
+      if (job.last_error) last.append(el("span", { className: "tag", text: job.last_error }));
+      body.append(el("tr", {},
+        el("th", { attrs: { scope: "row", title: job.prompt_preview || null }, text: job.name || job.id }),
+        el("td", { text: job.schedule || "—" }),
+        el("td", {}, job.paused ? badge("已暂停", "warn") : badge(job.state || "scheduled", "ok")),
+        el("td", { text: fmtTime(job.next_run_at) }),
+        last,
+        el("td", { className: "cell-actions" },
+          el("button", { className: "btn small", text: job.paused ? "恢复" : "暂停",
+            attrs: { type: "button", disabled: !res.available }, on: { click: () => toggleJob(job) } }),
+          el("button", { className: "btn danger small", text: "删除",
+            attrs: { type: "button", disabled: !res.available }, on: { click: () => deleteJob(job) } }),
+        ),
+      ));
+    }
+  }
+
+  async function loadCron() {
+    renderCron(await api("/api/cron"));
+  }
+
+  async function toggleJob(job) {
+    try {
+      const res = await api(`/api/cron/${encodeURIComponent(job.id)}/toggle`, { method: "POST", body: {} });
+      toast(res.job.paused ? `已暂停 ${job.name || job.id}` : `已恢复 ${job.name || job.id}`);
+      await loadCron();
+    } catch (err) {
+      reportError(err);
+    }
+  }
+
+  async function deleteJob(job) {
+    if (!(await confirmAction(`删除定时任务「${job.name || job.id}」？此操作不可撤销。`, "删除"))) return;
+    try {
+      await api(`/api/cron/${encodeURIComponent(job.id)}`, { method: "DELETE" });
+      toast("已删除");
+      await loadCron();
+    } catch (err) {
+      reportError(err);
+    }
+  }
+
+  function configBlock(title, value) {
+    const block = el("div", { className: "config-block" }, el("h3", { text: title }));
+    if (Array.isArray(value)) {
+      block.append(el("p", { text: value.length ? value.join("、") : "（空）" }));
+    } else if (value && typeof value === "object") {
+      const dl = el("dl", { className: "kv" });
+      kvList(dl, Object.entries(value).map(([k, v]) => [k, Array.isArray(v) ? v.join(", ") : String(v)]));
+      block.append(dl);
+    } else {
+      block.append(el("p", { text: value === null || value === undefined ? "—" : String(value) }));
+    }
+    return block;
+  }
+
+  function renderSettings(res) {
+    const ar = res.active_reply || {};
+    $("#arEnable").checked = !!ar.enable;
+    $("#arCooldown").value = ar.cooldown_s;
+    $("#arMin").value = ar.min_messages;
+    $("#arProb").value = ar.probability;
+    const c = res.config || {};
+    const box = $("#configSummary");
+    box.replaceChildren(
+      configBlock("允许的群聊", c.allowed_groups || []),
+      configBlock("管理员", c.admin_users || []),
+      configBlock("私聊白名单", c.allowed_private_users || []),
+      configBlock("机器人昵称", c.bot_names || []),
+      configBlock("群归档保留", `${c.group_archive_retention_days} 天 / 每群最多 ${c.group_archive_max_per_group} 条`),
+      configBlock("限流（limiter）", c.limiter || {}),
+      configBlock("拟人节奏（behavior）", c.behavior || {}),
+    );
+  }
+
+  async function enterCron() {
+    const [cron, settings] = await Promise.all([api("/api/cron"), api("/api/settings")]);
+    renderCron(cron);
+    renderSettings(settings);
+  }
+
+  function setupCron() {
+    $("#cronTick").addEventListener("click", async () => {
+      const btn = $("#cronTick");
+      btn.disabled = true;
+      try {
+        const res = await api("/api/cron/tick", { method: "POST", body: {} });
+        toast(res.status && res.status.last_error ? `巡检完成，但有错误：${res.status.last_error}` : `巡检完成，执行了 ${res.ran} 个任务`,
+          res.status && res.status.last_error ? "error" : "info");
+        await loadCron();
+      } catch (err) {
+        reportError(err);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+    $("#arForm").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const body = {
+        enable: $("#arEnable").checked,
+        cooldown_s: Number($("#arCooldown").value),
+        min_messages: Number($("#arMin").value),
+        probability: Number($("#arProb").value),
+      };
+      if (!Number.isInteger(body.min_messages)) {
+        toast("最少新消息数必须是整数", "error");
+        return;
+      }
+      try {
+        const res = await api("/api/settings/active-reply", { method: "POST", body });
+        renderSettings({ active_reply: res.active_reply, config: (await api("/api/settings")).config });
+        toast("自动插话设置已保存（重启后保留）");
+      } catch (err) {
+        reportError(err);
+      }
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // 6. 运行日志
+  // ------------------------------------------------------------------
+
+  async function loadLogs() {
+    const view = $("#logView");
+    const atBottom = view.scrollHeight - view.scrollTop - view.clientHeight < 40;
+    const res = await api("/api/logs", { query: { source: state.log.source, lines: $("#logLines").value } });
+    view.textContent = (res.lines || []).join("\n");
+    $("#logMeta").textContent = res.exists
+      ? `${res.source} · 最后 ${res.lines.length} 行（已自动脱敏）· ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`
+      : `${res.source} 日志文件不存在（可在 config.json 的 dashboard.log_files 指定路径）`;
+    if (atBottom) view.scrollTop = view.scrollHeight;
+  }
+
+  function syncLogTimer() {
+    clearInterval(state.timers.logs);
+    state.timers.logs = 0;
+    if (state.section === "logs" && $("#logAuto").checked) {
+      state.timers.logs = everyWhileVisible(loadLogs, 5000);
+    }
+  }
+
+  async function enterLogs() {
+    await loadLogs();
+    syncLogTimer();
+  }
+
+  function setupLogs() {
+    const tabs = $$("#logTabs [role=tab]");
+    tabs.forEach((tab, i) => {
+      tab.addEventListener("click", () => {
+        state.log.source = tab.dataset.log;
+        for (const t of tabs) {
+          const on = t === tab;
+          t.setAttribute("aria-selected", String(on));
+          t.tabIndex = on ? 0 : -1;
+        }
+        $("#logView").scrollTop = $("#logView").scrollHeight;
+        loadLogs().catch(reportError);
+      });
+      tab.addEventListener("keydown", (event) => {
+        if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+        event.preventDefault();
+        const next = tabs[(i + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
+        next.focus();
+        next.click();
+      });
+    });
+    $("#logLines").addEventListener("change", () => loadLogs().catch(reportError));
+    $("#logRefresh").addEventListener("click", () => loadLogs().catch(reportError));
+    $("#logAuto").addEventListener("change", syncLogTimer);
+    $("#logCopy").addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText($("#logView").textContent);
+        toast("已复制到剪贴板");
+      } catch {
+        const range = document.createRange();
+        range.selectNodeContents($("#logView"));
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        toast("无法直接写入剪贴板，已选中日志文本，请按 Ctrl+C 复制", "error");
+      }
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // 启动
+  // ------------------------------------------------------------------
+
+  function init() {
+    for (const d of $$("dialog")) setupDialog(d);
+    setupTheme();
+    setupAuth();
+    setupNav();
+    setupOverview();
+    setupArchive();
+    setupModels();
+    setupDocs();
+    setupCron();
+    setupLogs();
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && state.authed && state.section === "overview") {
+        loadOverview().catch(reportError);
+      }
+    });
+    checkAuth();
+  }
+
+  init();
+})();

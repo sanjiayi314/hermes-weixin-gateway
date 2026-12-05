@@ -1,0 +1,75 @@
+{
+  "_readme": "复制为 config.json 后按需修改；所有字段说明见 README.md。config.json 已被 .gitignore 忽略，切勿提交真实 token。",
+  "astrbot_ws_url": "ws://127.0.0.1:6199/ws",
+  "onebot_access_token": "REPLACE_WITH_RANDOM_SECRET_TOKEN",
+  "driver": "auto",
+  "bot_self_id": 100001,
+  "bot_names": [
+    "哈基米"
+  ],
+  "allowed_groups": [
+    "你的测试群"
+  ],
+  "admin_users": [
+    "你的微信昵称"
+  ],
+  "admin_avatar_hashes": [
+    "8位头像哈希_发消息后用/doctor查看"
+  ],
+  "allowed_private_users": [
+    "你的微信昵称"
+  ],
+  "poll_interval_s": 0.8,
+  "forward_all_group_messages": true,
+  "private_image_merge_s": 5.0,
+  "private_text_wait_s": 2.0,
+  "group_image_merge_s": 5.0,
+  "cron_tick_interval_s": 60.0,
+  "max_history_messages": 30,
+  "group_archive_retention_days": 90,
+  "group_archive_max_per_group": 50000,
+  "active_reply": {
+    "enable": true,
+    "cooldown_s": 90.0,
+    "min_messages": 3,
+    "probability": 0.22
+  },
+  "dashboard": {
+    "enable": true,
+    "host": "127.0.0.1",
+    "port": 6185,
+    "password": "",
+    "session_ttl_hours": 24,
+    "log_files": {
+      "gateway": "logs/hermes_gateway.log",
+      "bridge": "logs/wxbridge.log"
+    }
+  },
+  "limiter": {
+    "quiet_start": "01:00",
+    "quiet_end": "07:30",
+    "quiet_mode": "silent",
+    "exempt_private_admin": true,
+    "user_cooldown_s": 2.0,
+    "group_burst": 3,
+    "group_per_minute": 4.0,
+    "group_per_hour": 50,
+    "daily_quota": 400
+  },
+  "behavior": {
+    "read_cps": 25.0,
+    "type_cps": 18.0,
+    "think_range": [
+      0.3,
+      1.0
+    ],
+    "min_delay_s": 0.8,
+    "max_delay_s": 4.0,
+    "long_text_threshold": 2000,
+    "split_min_chars": 150,
+    "allowed_domains": [
+      "github.com",
+      "python.org"
+    ]
+  }
+}

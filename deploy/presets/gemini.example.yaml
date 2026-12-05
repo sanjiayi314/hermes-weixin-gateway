@@ -1,0 +1,25 @@
+# /preset 模板：Vertex AI Gemini 主模型 + 多级备用
+#
+# 用法：复制到 VPS 的 ~/.hermes/presets/gemini.yaml，然后在管理员私聊里发 /preset gemini
+# 只有 model / vertex / auxiliary / fallback_providers / agent.reasoning_effort 会被合并进
+# ~/.hermes/config.yaml，其他键会被忽略并在回复里提示。
+# 预设对嵌套字典做逐层合并：config.yaml 里已有的凭据（如 vertex.credentials_path）不会被覆盖。
+#
+# 不要在预设里写任何密钥 / service account JSON 内容；凭据放 ~/.hermes/.env 或现有 config.yaml。
+
+model:
+  provider: vertex
+  default: google/gemini-2.5-pro
+
+vertex:
+  region: global            # global / eu / us 走统一 aiplatform 主机（hermes_compat 补丁）
+  # project_id: YOUR_GCP_PROJECT_ID   # 仅当你的 Hermes 版本从 config.yaml 读取 project 时才需要
+
+fallback_providers:
+  - provider: vertex
+    model: google/gemini-2.5-flash
+  - provider: vertex
+    model: google/gemini-3.8-flash
+
+agent:
+  reasoning_effort: high    # low / medium / high / xhigh / off / default
