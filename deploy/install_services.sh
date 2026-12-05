@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # 安装开机自启 + 崩溃自动重启 + 看门狗 + 日志切分。需要 sudo。不会重启已登录的微信。
 set -euo pipefail
-BASE=/opt/wechat-hermes
-U=ubuntu
-ENVS='Environment=TZ=Asia/Shanghai HERMES_HOME=/home/ubuntu/.hermes DISPLAY=:1 XDG_RUNTIME_DIR=/tmp/xdg_ubuntu DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/wx_dbus_sess QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 PYTHONUNBUFFERED=1'
+BASE="${BASE:-/opt/wechat-hermes}"
+U="${RUN_USER:-ubuntu}"
+HOME_DIR="${RUN_HOME:-/home/$U}"
+HERMES_VENV="${HERMES_VENV:-/opt/hermes-agent/.venv}"
+XDG_DIR="${XDG_RUNTIME_DIR_WX:-/tmp/xdg_${U}}"
+ENVS="Environment=TZ=Asia/Shanghai HERMES_HOME=${HOME_DIR}/.hermes DISPLAY=:1 XDG_RUNTIME_DIR=${XDG_DIR} DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/wx_dbus_sess QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 PYTHONUNBUFFERED=1"
 
 sudo tee /etc/systemd/system/wx-hermes-gateway.service >/dev/null <<EOF
 [Unit]
@@ -14,7 +17,7 @@ After=network-online.target
 User=$U
 WorkingDirectory=$BASE
 $ENVS
-ExecStart=/opt/hermes-agent/.venv/bin/python $BASE/hermes_onebot_gateway.py $BASE/config.json
+ExecStart=$HERMES_VENV/bin/python $BASE/hermes_onebot_gateway.py $BASE/config.json
 Restart=always
 RestartSec=5
 StandardOutput=append:$BASE/logs/hermes_gateway.log
@@ -72,7 +75,7 @@ sudo chmod 440 /etc/sudoers.d/wx-watchdog
 sudo visudo -cf /etc/sudoers.d/wx-watchdog
 
 sudo tee /etc/logrotate.d/wechat-hermes >/dev/null <<EOF
-$BASE/logs/*.log /home/ubuntu/.hermes/logs/*.log {
+$BASE/logs/*.log $HOME_DIR/.hermes/logs/*.log {
     su $U $U
     daily
     maxsize 20M

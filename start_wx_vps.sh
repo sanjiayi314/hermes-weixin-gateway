@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export TZ="Asia/Shanghai"
-export DISPLAY=":1"
-export XDG_RUNTIME_DIR="/tmp/xdg_ubuntu"
-export DBUS_SESSION_BUS_ADDRESS="unix:path=/tmp/wx_dbus_sess"
+BASE_DIR="${BASE_DIR:-/opt/wechat-hermes}"
+export TZ="${TZ:-Asia/Shanghai}"
+export DISPLAY="${DISPLAY:-:1}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/xdg_${USER:-ubuntu}}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/tmp/wx_dbus_sess}"
 export QT_LINUX_ACCESSIBILITY_ALWAYS_ON="1"
 export LIBGL_ALWAYS_SOFTWARE="1"
 
@@ -38,8 +39,8 @@ for i in $(seq 1 25); do
     fi
 done
 
-DISPLAY=:1 scrot -o /tmp/wx_screen.png
-/opt/wechat-hermes/.venv/bin/python - <<'PY'
+DISPLAY="$DISPLAY" scrot -o /tmp/wx_screen.png
+"$BASE_DIR/.venv/bin/python" - <<'PY'
 from PIL import Image
 im = Image.open("/tmp/wx_screen.png")
 im.crop((440, 200, 840, 700)).save("/tmp/wx_qr_crop.png")

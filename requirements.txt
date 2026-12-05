@@ -1,0 +1,9 @@
+# Core runtime & test dependencies (cross-platform)
+# Linux AT-SPI2 bridge additionally uses system package `python3-pyatspi`
+# (create bridge venv with `python3 -m venv --system-site-packages .venv`).
+# For Windows UIA bridge, install `requirements-windows.txt` instead.
+
+websockets>=12.0
+aiohttp>=3.9
+Pillow>=10.0
+PyYAML>=6.0

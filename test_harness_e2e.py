@@ -774,8 +774,10 @@ class RepoTemplatesTest(unittest.TestCase):
             self.assertEqual(gw.cron_tick_interval_s, 60.0)
             self.assertEqual(gw.access_token, "REPLACE_WITH_RANDOM_SECRET_TOKEN")
         raw = Path(path).read_text(encoding="utf-8")
-        for real in (ADMIN_HASH, "demo-group", "\"owner\"", "38.75."):
+        for real in (ADMIN_HASH, "demo-group", "\"owner\""):
             self.assertNotIn(real, raw)
+        for ip in re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", raw):
+            self.assertEqual(ip, "127.0.0.1", f"unexpected non-loopback IP in config.example.json: {ip}")
 
     def test_preset_examples_apply_cleanly_without_secrets(self) -> None:
         presets_dir = Path(HERE) / "deploy" / "presets"

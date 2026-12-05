@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Python ${{ matrix.python-version }} & Lint
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run unit & E2E test suite
+        run: python -W error -m unittest discover -s . -p "test_*.py" -v
+
+      - name: Check Dashboard JS syntax
+        run: node --check dashboard_ui/app.js
+
+      - name: Check shell script syntax and LF endings
+        run: |
+          bash -n deploy/install_services.sh deploy/update_vps.sh deploy/watchdog.sh start_hermes_and_bridge.sh start_wx_vps.sh
+          python - <<'PY'
+          import pathlib, sys
+          bad = []
+          for p in [
+              "deploy/install_services.sh",
+              "deploy/update_vps.sh",
+              "deploy/watchdog.sh",
+              "start_hermes_and_bridge.sh",
+              "start_wx_vps.sh",
+          ]:
+              if b"\r\n" in pathlib.Path(p).read_bytes():
+                  bad.append(p)
+          if bad:
+              print("CRLF detected in shell scripts:", bad, file=sys.stderr)
+              sys.exit(1)
+          print("All shell scripts use LF line endings.")
+          PY

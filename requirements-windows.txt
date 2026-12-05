@@ -1,0 +1,6 @@
+# Windows UIA bridge dependencies (includes core dependencies)
+-r requirements.txt
+
+uiautomation>=2.0
+pyperclip>=1.8
+pywin32>=306; sys_platform == "win32"

@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BASE_DIR="/opt/wechat-hermes"
-HERMES_PY="/opt/hermes-agent/.venv/bin/python"
-BRIDGE_PY="$BASE_DIR/.venv/bin/python"
+BASE_DIR="${BASE_DIR:-/opt/wechat-hermes}"
+HERMES_PY="${HERMES_PY:-/opt/hermes-agent/.venv/bin/python}"
+BRIDGE_PY="${BRIDGE_PY:-$BASE_DIR/.venv/bin/python}"
 LOG_DIR="$BASE_DIR/logs"
 mkdir -p "$LOG_DIR"
 
-export TZ="Asia/Shanghai"
-export HERMES_HOME="$HOME/.hermes"
-export DISPLAY=":1"
-export XDG_RUNTIME_DIR="/tmp/xdg_ubuntu"
-export DBUS_SESSION_BUS_ADDRESS="unix:path=/tmp/wx_dbus_sess"
+export TZ="${TZ:-Asia/Shanghai}"
+export HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
+export DISPLAY="${DISPLAY:-:1}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/xdg_${USER:-ubuntu}}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/tmp/wx_dbus_sess}"
 export QT_LINUX_ACCESSIBILITY_ALWAYS_ON="1"
 export PYTHONUNBUFFERED="1"
 
