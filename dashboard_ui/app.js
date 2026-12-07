@@ -1054,8 +1054,8 @@
 
     // Tab 2: 群上下文与记忆
     $("#setGcEnable").checked = gc.enable !== false;
-    $("#setGcMax").value = gc.max_messages ?? 20;
-    $("#setGcAlways").value = gc.always_include_recent ?? 8;
+    $("#setGcMax").value = gc.max_messages ?? 30;
+    $("#setGcAlways").value = gc.always_include_recent ?? 16;
     $("#setGcMaxAge").value = gc.max_age_minutes ?? 180;
     $("#setGcIncludeBot").checked = gc.include_bot_replies !== false;
     $("#setGcTimestamps").checked = gc.include_timestamps !== false;

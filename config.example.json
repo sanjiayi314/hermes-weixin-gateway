@@ -37,8 +37,8 @@
   "group_archive_max_per_group": 50000,
   "group_context": {
     "enable": true,
-    "max_messages": 20,
-    "always_include_recent": 8,
+    "max_messages": 30,
+    "always_include_recent": 16,
     "max_age_minutes": 180,
     "include_bot_replies": true,
     "include_timestamps": true

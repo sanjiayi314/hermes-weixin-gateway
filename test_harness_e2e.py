@@ -406,12 +406,12 @@ class E2EHarnessTest(unittest.IsolatedAsyncioTestCase):
         dm_req, grp_req = h.backend.requests[2], h.backend.requests[3]
         self.assertEqual(dm_req.conversation_history[0], {"role": "user", "content": "记住暗号是星海"})
         self.assertEqual(dm_req.conversation_history[1], {"role": "assistant", "content": "收到喵~1"})
-        self.assertTrue(grp_req.conversation_history)
-        for m in grp_req.conversation_history:
-            self.assertIn(m["role"], ("user", "assistant"))
-            self.assertNotIn("tool_calls", m)
-            self.assertNotIn("SECRET-TOOL-OUTPUT", m["content"])
-        self.assertIn("群里第一句", grp_req.conversation_history[0]["content"])
+        # 群聊启用统一时间线时不再把重复的 user/assistant 轮次塞进 conversation_history，
+        # 而是由持久化的 group_history 在单条时间线中完整还原上一轮群友发言与机器人回复
+        self.assertEqual(grp_req.conversation_history, [])
+        self.assertIn("群里第一句", grp_req.user_message)
+        self.assertIn("收到喵~2", grp_req.user_message)
+        self.assertNotIn("SECRET-TOOL-OUTPUT", grp_req.user_message)
         self.assertEqual(h.driver.texts("owner"), ["已清空当前会话短期上下文（长期记忆 MEMORY.md / USER.md 保留）喵~",
                                                 "收到喵~1", "收到喵~3"])
 
@@ -768,6 +768,96 @@ class E2EHarnessTest(unittest.IsolatedAsyncioTestCase):
         await h.pump()
         self.assertTrue(h.driver.sent)
         self.assertIn("https://any-new-domain.example/path", h.driver.sent[-1]["text"])
+
+    async def test_e2e_multi_party_group_chat_bystander_no_duplication_and_callback_search(self) -> None:
+        """端到端模拟多人群聊：旁观插话防误认、不引用、零重复时间线与自主归档 callback 检索。"""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            h = _E2EHarness(
+                tmp,
+                start=ts(14, 0),
+                config_over={
+                    "admin_users": ["zjy"],
+                    "allowed_private_users": ["zjy"],
+                    "active_reply": {
+                        "enable": True,
+                        "cooldown_s": 10.0,
+                        "min_messages": 2,
+                        "probability": 1.0,
+                        "question_boost": 0.0,
+                        "ignore_url_only": True,
+                    },
+                    "group_context": {
+                        "enable": True,
+                        "max_messages": 30,
+                        "always_include_recent": 16,
+                        "max_age_minutes": 180,
+                        "include_bot_replies": True,
+                        "include_timestamps": True,
+                    },
+                },
+            )
+            h.gateway = h.make_gateway(archive_file=tmp / "archive.db")
+            h.gateway._rng = lambda: 0.0
+            await h.start()
+            try:
+                assert h.gateway.archive is not None
+                h.gateway.archive.record(
+                    group_id=h.gid, group_name=GROUP, sender_id=101, sender_name="zjy",
+                    is_admin=True, is_bot=False, text="这把要是赢了我请全群喝霸王茶姬",
+                    has_image=False, ts=ts(10, 15),
+                )
+
+                # 1) 群友互聊 + @别人 + 引用别人
+                h.clock.advance(60)
+                h.driver.say(GROUP, "我等下去楼下拿外卖", "揚🐑")
+                await h.pump()
+                h.clock.advance(10)
+                h.driver.say(GROUP, "@揚🐑 顺便帮我带一杯冰美式", "LY")
+                await h.pump()
+                # @其他群友不触发 active_reply
+                self.assertEqual(len(h.backend.requests), 0)
+
+                h.clock.advance(10)
+                h.driver.say(GROUP, "你现在去吗", "LY")
+                await h.pump()
+                # 第 1 次旁观插话触发：时间线完整包含前两条，且带旁观与「你」防误认指令；发消息不引用
+                self.assertEqual(len(h.backend.requests), 1)
+                r1 = h.backend.requests[0]
+                self.assertTrue(r1.is_active_reply)
+                self.assertEqual(r1.conversation_history, [])
+                self.assertIn("我等下去楼下拿外卖", r1.user_message)
+                self.assertIn("@揚🐑 顺便帮我带一杯冰美式", r1.user_message)
+                self.assertIn("[最新一条/未@你]", r1.user_message)
+                self.assertIn("主语「你」铁律", r1.user_message)
+                self.assertEqual(h.driver.sent[-1]["quote_target"], "")
+                self.assertEqual(h.driver.sent[-1]["quote_sender"], "")
+
+                # 2) 多轮之后再次 @bot：无历史套娃重复，且直接显式引用提问者
+                h.clock.advance(60)
+                h.driver.say(GROUP, "马上出门\n引用 LY 的消息 : 你现在去吗", "揚🐑")
+                await h.pump()
+                h.clock.advance(30)
+                h.driver.say(GROUP, "@哈基米 上午 zjy 是不是答应请喝奶茶来着", "揚🐑")
+                await h.pump()
+                r_last = h.backend.requests[-1]
+                self.assertFalse(r_last.is_active_reply)
+                self.assertEqual(r_last.conversation_history, [])
+                self.assertEqual(r_last.user_message.count("我等下去楼下拿外卖"), 1)
+                self.assertIn("[引用 LY 的消息 : 你现在去吗]", r_last.user_message)
+                self.assertIn("wechat_search_group_history", r_last.ephemeral_system_prompt)
+                self.assertEqual(h.driver.sent[-1]["quote_sender"], "揚🐑")
+
+                # 3) 归档检索对普通群友锁定当前群并能精准找回上午的奶茶 flag
+                cb = h.gateway.search_group_history_sync(
+                    query="霸王茶姬", is_admin=False,
+                    source={"chat_type": "group", "chat_id": str(h.gid)},
+                )
+                self.assertTrue(cb["ok"])
+                self.assertEqual(cb["total"], 1)
+                self.assertIn("请全群喝霸王茶姬", cb["results"][0])
+            finally:
+                await h.close()
 
 
 class RepoTemplatesTest(unittest.TestCase):
