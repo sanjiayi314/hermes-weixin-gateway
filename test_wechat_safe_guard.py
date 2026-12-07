@@ -773,6 +773,38 @@ class IntegrationTest(unittest.TestCase):
         self.assertTrue(lim.check("g", "v", cost=1).allowed)
         self.assertEqual(lim.check("g", "w", cost=1).reason, "group_bucket")
 
+    def test_quiet_mode_off_and_update_config_preserves_quota_and_breaker(self):
+        lim, clock = make_limiter(ts(2, 0), quiet_mode="off", daily_quota=2, group_burst=5)
+        self.assertTrue(lim.check("g", "u1").allowed)
+        # 热更新配额但不重置当日已用次数
+        lim.update_config(LimiterConfig(quiet_mode="off", daily_quota=2, group_burst=5, group_per_minute=4.0))
+        self.assertTrue(lim.check("g", "u2").allowed)
+        self.assertEqual(lim.check("g", "u3").reason, "daily_quota")
+        # 熔断状态同样保留
+        lim.report_high_risk("notice")
+        lim.update_config(LimiterConfig(quiet_mode="off", daily_quota=100, group_burst=5))
+        self.assertEqual(lim.check("g", "u4").reason, "circuit_open")
+
+    def test_behavior_toggles_split_t2i_and_risk(self):
+        long_text = "第一句内容。" * 20 + "第二句内容。" * 20
+        # 关闭分段与长文转图、关闭风险词拦截
+        sim = HumanBehaviorSimulator(
+            BehaviorConfig(
+                long_text_threshold=50,
+                t2i_enabled=False,
+                split_enabled=False,
+                split_min_chars=10,
+                risk_check_enabled=False,
+            ),
+            rng=StubRng(),
+        )
+        p1 = sim.plan("hi", long_text)
+        self.assertTrue(p1.ok)
+        self.assertFalse(p1.render_to_image)
+        self.assertEqual(len(p1.segments), 1)
+        p2 = sim.plan("hi", "扫码领红包")
+        self.assertTrue(p2.ok)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

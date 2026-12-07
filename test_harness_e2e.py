@@ -750,6 +750,25 @@ class E2EHarnessTest(unittest.IsolatedAsyncioTestCase):
                                    state_file=self.tmp / "tiny.json")
         self.assertEqual(tiny.cron_tick_interval_s, 1.0)
 
+    async def test_live_settings_reload_syncs_gateway_to_bridge_over_ws(self) -> None:
+        h = self.h
+        await h.start()
+        _s, patch, _saved = h.gateway.update_runtime_settings({
+            "reply_on_quote_bot": False,
+            "behavior": {"allowed_domains": ["*"]},
+        })
+        synced, status, err = await h.gateway.push_bridge_config(patch)
+        self.assertTrue(synced, err)
+        self.assertEqual(status, "synced")
+        self.assertFalse(h.bridge.reply_on_quote_bot)
+        self.assertTrue(h.bridge.sim._allow_all_links)
+        # 验证桥接立刻放行任意外链，不再替换成 [链接已省略]
+        h.backend.reply_fn = lambda _req: "看看这个 https://any-new-domain.example/path"
+        h.driver.say(GROUP, "@哈基米 给我发链接", "LY")
+        await h.pump()
+        self.assertTrue(h.driver.sent)
+        self.assertIn("https://any-new-domain.example/path", h.driver.sent[-1]["text"])
+
 
 class RepoTemplatesTest(unittest.TestCase):
     def test_config_example_parses_and_builds_runtime_objects(self) -> None:

@@ -1769,7 +1769,7 @@ def build_limiter_config(d: Optional[dict]) -> LimiterConfig:
 
 def build_behavior_config(d: Optional[dict]) -> BehaviorConfig:
     d = dict(d or {})
-    for k in ("think_range", "allowed_domains"):
+    for k in ("think_range", "allowed_domains", "risk_words"):
         if k in d:
             d[k] = tuple(d[k])
     return BehaviorConfig(**d)
@@ -1840,7 +1840,10 @@ class OneBotWSBridge:
             str(n).strip() for n in config.get("allowed_private_users", config.get("admin_users", [])) if str(n).strip()
         )
         self.forward_all_group_messages: bool = bool(config.get("forward_all_group_messages", False))
+        self.reply_on_quote_bot: bool = bool(config.get("reply_on_quote_bot", True))
         self.poll_interval_s = float(config.get("poll_interval_s", 0.8))
+        self._limiter_raw: dict = dict(config.get("limiter") or {}) if isinstance(config.get("limiter"), dict) else {}
+        self._behavior_raw: dict = dict(config.get("behavior") or {}) if isinstance(config.get("behavior"), dict) else {}
         self.driver = driver
         self.limiter = limiter or AntiBanRateLimiter(build_limiter_config(config.get("limiter")), clock)
         self.sim = simulator or HumanBehaviorSimulator(
@@ -2147,10 +2150,10 @@ class OneBotWSBridge:
             matched_name, prompt = extract_mention_with_name(raw, self.bot_names)
             sender, body = split_sender(raw)
             main_b, quote_line, ref_sender, ref_body = split_wechat_quote(body)
-            if matched_name is None and quote_line and self.bot_names:
+            if matched_name is None and quote_line and self.bot_names and self.reply_on_quote_bot:
                 ref_norm = _norm(ref_sender)
                 is_bot_ref = (ref_norm in bot_norms) if ref_norm else False
-                # 若群友直接右键引用了机器人的消息（未手打 @哈基米），自动视同 @ 唤醒机器人
+                # 若群友直接右键引用了机器人的消息（未手打 @哈基米），在开启 reply_on_quote_bot 时自动视同 @ 唤醒机器人
                 if is_bot_ref or self.tracker.is_recent_self_sent(ref_body):
                     matched_name = self.bot_names[0]
                     prompt = f"{main_b.strip()}\n[{quote_line}]".strip() if main_b.strip() else f"[{quote_line}]"
@@ -2513,9 +2516,132 @@ class OneBotWSBridge:
             if action in ("upload_group_file", "upload_private_file"):
                 file_seg = {"type": "file", "data": {"file": params.get("file", ""), "name": params.get("name", "")}}
                 return self._act_send({**params, "message": [file_seg]}, echo)
+            if action == "reload_config":
+                applied = self.apply_runtime_config(params)
+                return self._resp("ok", 0, {"applied": applied}, echo)
         except (TypeError, ValueError) as exc:
             return self._resp("failed", 100, None, echo, f"bad params: {exc}")
         return self._resp("failed", 1404, None, echo, f"unsupported action: {action}")
+
+    def apply_runtime_config(self, patch: dict) -> list[str]:
+        """校验并热更新桥接运行时配置（由网关 Dashboard 经 OneBot reload_config 下发），失败不做部分修改。"""
+        if not isinstance(patch, dict):
+            raise ValueError("patch must be an object")
+        allowed = {
+            "bot_names", "allowed_groups", "allowed_private_users", "admin_users",
+            "admin_avatar_hashes", "forward_all_group_messages", "reply_on_quote_bot",
+            "poll_interval_s", "private_image_merge_s", "private_text_wait_s",
+            "group_image_merge_s", "limiter", "behavior",
+        }
+        unknown = sorted(set(patch) - allowed)
+        if unknown:
+            raise ValueError(f"unsupported bridge config keys: {', '.join(unknown)}")
+
+        def _str_list(key: str, *, allow_empty: bool = True) -> list[str]:
+            val = patch[key]
+            if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+                raise ValueError(f"{key} must be a list of strings")
+            cleaned = [x.strip() for x in val if x.strip()]
+            if not allow_empty and not cleaned:
+                raise ValueError(f"{key} must not be empty")
+            return cleaned
+
+        def _float_in(key: str, lo: float, hi: float) -> float:
+            val = patch[key]
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ValueError(f"{key} must be a number")
+            num = float(val)
+            if num != num or not lo <= num <= hi:
+                raise ValueError(f"{key} out of range [{lo}, {hi}]")
+            return num
+
+        def _bool_val(key: str) -> bool:
+            val = patch[key]
+            if not isinstance(val, bool):
+                raise ValueError(f"{key} must be a boolean")
+            return val
+
+        staged: dict[str, Any] = {}
+        if "bot_names" in patch:
+            staged["bot_names"] = _str_list("bot_names", allow_empty=False)
+        for k in ("allowed_groups", "allowed_private_users", "admin_users", "admin_avatar_hashes"):
+            if k in patch:
+                staged[k] = _str_list(k, allow_empty=True)
+        for k in ("forward_all_group_messages", "reply_on_quote_bot"):
+            if k in patch:
+                staged[k] = _bool_val(k)
+        if "poll_interval_s" in patch:
+            staged["poll_interval_s"] = _float_in("poll_interval_s", 0.2, 60.0)
+        for k in ("private_image_merge_s", "private_text_wait_s", "group_image_merge_s"):
+            if k in patch:
+                staged[k] = _float_in(k, 0.0, 60.0)
+
+        new_lim_cfg = None
+        new_exempt_dm = None
+        merged_lim: Optional[dict] = None
+        if "limiter" in patch:
+            if not isinstance(patch["limiter"], dict):
+                raise ValueError("limiter must be an object")
+            merged_lim = {**self._limiter_raw, **patch["limiter"]}
+            if "exempt_private_admin" in merged_lim and not isinstance(merged_lim["exempt_private_admin"], bool):
+                raise ValueError("limiter.exempt_private_admin must be a boolean")
+            new_exempt_dm = bool(merged_lim.get("exempt_private_admin", self.exempt_private_admin))
+            new_lim_cfg = build_limiter_config(merged_lim)
+
+        new_sim = None
+        merged_beh: Optional[dict] = None
+        if "behavior" in patch:
+            if not isinstance(patch["behavior"], dict):
+                raise ValueError("behavior must be an object")
+            merged_beh = {**self._behavior_raw, **patch["behavior"]}
+            beh_cfg = build_behavior_config(merged_beh)
+            new_sim = HumanBehaviorSimulator(
+                beh_cfg,
+                rng=getattr(self.sim, "_rng", None),
+                on_high_risk=getattr(self.sim, "_on_high_risk", None),
+                render_to_image_cb=getattr(self.sim, "_render_cb", render_text_to_png),
+            )
+
+        with self._lock:
+            if "bot_names" in staged:
+                self.bot_names = staged["bot_names"]
+            if "allowed_groups" in staged and hasattr(self.driver, "allowed_groups"):
+                self.driver.allowed_groups = tuple(staged["allowed_groups"])
+            if "allowed_private_users" in staged:
+                self.allowed_private_users = tuple(staged["allowed_private_users"])
+                if hasattr(self.driver, "allowed_private_users"):
+                    self.driver.allowed_private_users = self.allowed_private_users
+            if "admin_users" in staged:
+                self.admin_ids = {user_id_for_name(n) for n in staged["admin_users"]}
+            if "admin_avatar_hashes" in staged:
+                self.admin_avatar_hashes = {h.lower() for h in staged["admin_avatar_hashes"]}
+            if "forward_all_group_messages" in staged:
+                self.forward_all_group_messages = staged["forward_all_group_messages"]
+            if "reply_on_quote_bot" in staged:
+                self.reply_on_quote_bot = staged["reply_on_quote_bot"]
+            if "poll_interval_s" in staged:
+                self.poll_interval_s = staged["poll_interval_s"]
+            if "private_image_merge_s" in staged:
+                self.private_image_merge_s = staged["private_image_merge_s"]
+            if "private_text_wait_s" in staged:
+                self.private_text_wait_s = staged["private_text_wait_s"]
+            if "group_image_merge_s" in staged:
+                self.group_image_merge_s = staged["group_image_merge_s"]
+            if new_lim_cfg is not None and merged_lim is not None:
+                self._limiter_raw = merged_lim
+                if new_exempt_dm is not None:
+                    self.exempt_private_admin = new_exempt_dm
+                upd = getattr(self.limiter, "update_config", None)
+                if callable(upd):
+                    upd(new_lim_cfg)
+                else:
+                    self.limiter = AntiBanRateLimiter(new_lim_cfg, self._clock)
+            if new_sim is not None and merged_beh is not None:
+                self._behavior_raw = merged_beh
+                self.sim = new_sim
+        applied = sorted(patch.keys())
+        log.info("Bridge runtime config reloaded: %s", ", ".join(applied))
+        return applied
 
     @staticmethod
     def _strip_leaked_thinking(text: str) -> str:

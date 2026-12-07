@@ -727,7 +727,7 @@ class HermesOneBotGatewayTest(unittest.IsolatedAsyncioTestCase):
         }
 
     def _group_ev(self, text: str, *, uid: int, nick: str, role: str = "member", at: bool = True,
-                  mid: int = 901, avatar_hash: str = "") -> dict[str, Any]:
+                  mid: int = 901, avatar_hash: str = "", gid: int = 3661605345) -> dict[str, Any]:
         segs: list[dict[str, Any]] = [{"type": "text", "data": {"text": text}}]
         if at:
             segs.insert(0, {"type": "at", "data": {"qq": "100001"}})
@@ -738,7 +738,7 @@ class HermesOneBotGatewayTest(unittest.IsolatedAsyncioTestCase):
             "post_type": "message",
             "message_type": "group",
             "self_id": 100001,
-            "group_id": 3661605345,
+            "group_id": gid,
             "user_id": uid,
             "message_id": mid,
             "message": segs,
@@ -1010,6 +1010,256 @@ class HermesOneBotGatewayTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gw._ws.sent[-1]["action"], "send_group_msg")
         self.assertIn("/doctor 仅限在私聊窗口查看", gw._ws.sent[-1]["params"]["message"])
         self.assertNotIn("Watchdog", gw._ws.sent[-1]["params"]["message"])
+
+    async def test_active_reply_noise_filter_whitelist_and_no_reply_preserves_context(self) -> None:
+        now = [1_700_000_000.0]
+        reply_box = ["[NO_REPLY]"]
+        backend = _FakeBackend(reply_fn=lambda _req: reply_box[0])
+        gw = HermesOneBotGateway(
+            {
+                "bot_self_id": 100001,
+                "bot_names": ["哈基米"],
+                "admin_users": ["owner"],
+                "active_reply": {
+                    "enable": True,
+                    "cooldown_s": 60.0,
+                    "min_messages": 2,
+                    "probability": 1.0,
+                    "ignore_url_only": True,
+                    "whitelist": ["demo-group"],
+                },
+                "group_context": {
+                    "enable": True,
+                    "max_messages": 10,
+                    "always_include_recent": 6,
+                    "max_age_minutes": 180,
+                },
+            },
+            config_mgr=self.cfg_mgr,
+            backend=backend,
+            clock=lambda: now[0],
+            rng=lambda: 0.0,
+            state_file=Path(self.tmp.name) / "ar_ctx.json",
+        )
+        self.addCleanup(gw.close)
+        ws = _FakeWebSocket()
+        ws.gateway = gw
+        gw._ws = ws
+        gw._group_names[3661605345] = "demo-group"
+        gw._group_names[999999] = "other-group"
+        ly_uid = user_id_for_name("LY")
+
+        # 1) 非白名单群不触发自动插话
+        for idx, body in enumerate(("第一句", "第二句", "第三句聊聊吧"), start=1):
+            await gw.handle_event(self._group_ev(body, uid=ly_uid, nick="LY", at=False, mid=idx, gid=999999))
+        self.assertEqual(len(backend.requests), 0)
+
+        # 2) 纯数字/纯链接/纯图片占位不触发自动插话
+        for idx, body in enumerate(("3640", "https://example.com/a", "Image"), start=10):
+            now[0] += 5
+            await gw.handle_event(self._group_ev(body, uid=ly_uid, nick="LY", at=False, mid=idx))
+        self.assertEqual(len(backend.requests), 0)
+
+        # 3) 正常聊天触发自动插话，模型返回 [NO_REPLY]：必须刷新冷却（不连发）且绝不丢失上下文！
+        now[0] += 5
+        await gw.handle_event(self._group_ev("大家晚上去哪吃饭呀", uid=ly_uid, nick="LY", at=False, mid=20))
+        self.assertEqual(len(backend.requests), 1)
+        self.assertTrue(backend.requests[0].is_active_reply)
+        self.assertEqual(len(ws.sent), 0)
+
+        # 冷却期内立刻再发 3 条不会再次触发自动插话
+        for idx, body in enumerate(("火锅吧", "海底捞行吗", "或者去吃烤肉"), start=21):
+            now[0] += 5
+            await gw.handle_event(self._group_ev(body, uid=ly_uid, nick="LY", at=False, mid=idx))
+        self.assertEqual(len(backend.requests), 1)
+
+        # 4) 随后管理员通过私聊向群里发了一条消息，再在群里 @bot 问最近聊了什么：
+        #    应该同时看到 [NO_REPLY] 前后的群友消息 AND 机器人跨窗发进群的 <bot_group_message>！
+        now[0] += 5
+        send_res = await gw.send_wechat_async("demo-group", text="本喵刚搬来一条新情报")
+        self.assertTrue(send_res["ok"])
+        reply_box[0] = "刚才大家在聊晚上吃火锅还是烤肉喵"
+        now[0] += 5
+        await gw.handle_event(self._group_ev("刚才大家聊啥呢", uid=ly_uid, nick="LY", at=True, mid=30))
+        self.assertEqual(len(backend.requests), 2)
+        prompt = backend.requests[1].user_message
+        self.assertIn("大家晚上去哪吃饭呀", prompt)
+        self.assertIn("或者去吃烤肉", prompt)
+        self.assertIn('<bot_group_message sender="哈基米">本喵刚搬来一条新情报</bot_group_message>', prompt)
+        self.assertIn("群聊「demo-group」", prompt)
+
+        # 5) 紧接着再来一条 @bot：保底滑动窗口 always_include_recent 仍保留近期聊天和机器人上一句回复
+        now[0] += 5
+        await gw.handle_event(self._group_ev("那具体几个人去？", uid=ly_uid, nick="LY", at=True, mid=31))
+        prompt2 = backend.requests[2].user_message
+        self.assertIn("刚才大家聊啥呢", prompt2)
+        self.assertIn('<bot_group_message sender="哈基米">刚才大家在聊晚上吃火锅还是烤肉喵</bot_group_message>', prompt2)
+
+        # 6) 超过 max_age_minutes 后旧话题自动过期，不再混进新话题上下文
+        now[0] += 200 * 60
+        await gw.handle_event(self._group_ev("今天天气真冷", uid=ly_uid, nick="LY", at=True, mid=32))
+        prompt3 = backend.requests[3].user_message
+        self.assertNotIn("或者去吃烤肉", prompt3)
+
+    async def test_wake_prefixes_reply_prefix_quote_toggle_and_empty_mention(self) -> None:
+        backend = _FakeBackend(reply_fn=lambda _req: "收到")
+        gw = HermesOneBotGateway(
+            {
+                "bot_self_id": 100001,
+                "bot_names": ["哈基米"],
+                "admin_users": ["owner"],
+                "active_reply": {"enable": False},
+                "wake_prefixes": ["!", "！"],
+                "reply_with_quote": False,
+                "reply_prefix": "[喵] ",
+                "empty_mention_reply": "找本喵啥事？",
+            },
+            config_mgr=self.cfg_mgr,
+            backend=backend,
+            state_file=Path(self.tmp.name) / "wake.json",
+        )
+        self.addCleanup(gw.close)
+        ws = _FakeWebSocket()
+        ws.gateway = gw
+        gw._ws = ws
+        gw._group_names[3661605345] = "demo-group"
+        ly_uid = user_id_for_name("LY")
+
+        # 空 @ 直接返回预设快捷回复，不调用 LLM
+        await gw.handle_event(self._group_ev("", uid=ly_uid, nick="LY", at=True, mid=1))
+        self.assertEqual(len(backend.requests), 0)
+        self.assertEqual(ws.sent[-1]["params"]["message"], "找本喵啥事？")
+
+        # 命中唤醒前缀无需 @，回复带 reply_prefix 且不带 [CQ:reply,...]
+        await gw.handle_event(self._group_ev("!帮我算下 1+1", uid=ly_uid, nick="LY", at=False, mid=2))
+        self.assertEqual(len(backend.requests), 1)
+        self.assertIn("帮我算下 1+1", backend.requests[0].user_message)
+        self.assertEqual(ws.sent[-1]["params"]["message"], "[喵] 收到")
+        self.assertNotIn("[CQ:reply", ws.sent[-1]["params"]["message"])
+
+    async def test_cold_start_archive_backfill_via_handle_event_and_exact_whitelist(self) -> None:
+        now = [1_700_100_000.0]
+        arch_file = Path(self.tmp.name) / "cold_archive.db"
+        # 1) 预写入 5 条历史群聊归档（模拟重启前的聊天记录）
+        gw_seed = HermesOneBotGateway(
+            {"bot_self_id": 100001, "bot_names": ["哈基米"], "admin_users": ["owner"]},
+            config_mgr=self.cfg_mgr,
+            backend=_FakeBackend(),
+            clock=lambda: now[0],
+            state_file="",
+            archive_file=arch_file,
+        )
+        assert gw_seed.archive is not None
+        for i in range(1, 6):
+            gw_seed.archive.record(
+                group_id=3661605345, group_name="demo-group",
+                sender_id=100 + i, sender_name=f"群友{i}", is_admin=False, is_bot=False,
+                text=f"冷启动前讨论话题{i}", has_image=False, ts=now[0] - (600 - i * 60),
+            )
+        # 另插一条 26 小时前的消息验证跨天带 MM-DD
+        gw_seed.archive.record(
+            group_id=3661605345, group_name="demo-group",
+            sender_id=109, sender_name="老群友", is_admin=False, is_bot=False,
+            text="昨天聊的旧事", has_image=False, ts=now[0] - 26 * 3600,
+        )
+        gw_seed.close()
+
+        # 2) 冷启动新网关（内存 _group_history 为空），经 handle_event 收到第一次 @bot
+        backend = _FakeBackend(reply_fn=lambda _r: "知道啦")
+        gw = HermesOneBotGateway(
+            {
+                "bot_self_id": 100001,
+                "bot_names": ["哈基米"],
+                "admin_users": ["owner"],
+                "active_reply": {"enable": True, "cooldown_s": 0.0, "min_messages": 1, "probability": 1.0,
+                                 "whitelist": ["demo"]},  # 子串 'demo' 不应误匹配 'demo-group'
+                "group_context": {"enable": True, "max_messages": 10, "always_include_recent": 8, "max_age_minutes": 48 * 60},
+            },
+            config_mgr=self.cfg_mgr,
+            backend=backend,
+            clock=lambda: now[0],
+            rng=lambda: 0.0,
+            state_file="",
+            archive_file=arch_file,
+        )
+        self.addCleanup(gw.close)
+        ws = _FakeWebSocket()
+        ws.gateway = gw
+        gw._ws = ws
+        gw._group_names[3661605345] = "demo-group"
+        ly_uid = user_id_for_name("LY")
+
+        # 精确白名单校验：'demo' 不匹配 'demo-group'，无 @ 不会激活插话
+        await gw.handle_event(self._group_ev("今天聊点啥呀", uid=ly_uid, nick="LY", at=False, mid=1))
+        self.assertEqual(len(backend.requests), 0)
+
+        # 第一次 @bot：应同时补齐归档里的 5 条 + 昨天 1 条 + 刚才 1 条，且不重复当前 @ 消息
+        now[0] += 10
+        await gw.handle_event(self._group_ev("总结一下刚才聊了啥", uid=ly_uid, nick="LY", at=True, mid=2))
+        self.assertEqual(len(backend.requests), 1)
+        prompt = backend.requests[0].user_message
+        for i in range(1, 6):
+            self.assertIn(f"冷启动前讨论话题{i}", prompt)
+        self.assertIn("今天聊点啥呀", prompt)
+        self.assertIn("昨天聊的旧事", prompt)
+        self.assertRegex(prompt, r"\[\d{2}-\d{2} \d{2}:\d{2}\] <untrusted_group_message sender=\"老群友\">")
+        self.assertEqual(prompt.count("总结一下刚才聊了啥"), 1)
+
+    async def test_restart_with_both_state_and_archive_never_duplicates_context(self) -> None:
+        now = [1_700_200_000.0]
+        state_file = Path(self.tmp.name) / "restart_state.json"
+        arch_file = Path(self.tmp.name) / "restart_archive.db"
+        cfg = {
+            "bot_self_id": 100001,
+            "bot_names": ["哈基米"],
+            "admin_users": ["owner"],
+            "active_reply": {"enable": False},
+            "group_context": {"enable": True, "max_messages": 20, "always_include_recent": 10, "max_age_minutes": 180},
+        }
+        ly_uid = user_id_for_name("LY")
+
+        # 1) 写入 5 条消息到同时启用 state + archive 的网关
+        gw1 = HermesOneBotGateway(cfg, config_mgr=self.cfg_mgr, backend=_FakeBackend(),
+                                  clock=lambda: now[0], state_file=state_file, archive_file=arch_file)
+        gw1._group_names[3661605345] = "demo-group"
+        for i in range(5):
+            now[0] += 10
+            await gw1.handle_event(self._group_ev(f"重启测试消息-{i}", uid=ly_uid, nick="LY", at=False, mid=10 + i))
+        gw1.close()
+
+        # 2) 带 archive_id 的正常重启：每条消息恰好出现 1 次
+        backend2 = _FakeBackend(reply_fn=lambda _r: "ok")
+        gw2 = HermesOneBotGateway(cfg, config_mgr=self.cfg_mgr, backend=backend2,
+                                  clock=lambda: now[0], state_file=state_file, archive_file=arch_file)
+        self.addCleanup(gw2.close)
+        ws2 = _FakeWebSocket()
+        ws2.gateway = gw2
+        gw2._ws = ws2
+        now[0] += 10
+        await gw2.handle_event(self._group_ev("刚聊了什么", uid=ly_uid, nick="LY", at=True, mid=50))
+        prompt2 = backend2.requests[0].user_message
+        for i in range(5):
+            self.assertEqual(prompt2.count(f"重启测试消息-{i}"), 1, f"duplicated msg-{i} on normal restart")
+
+        # 3) 兼容旧版 state（剥离 archive_id 字段，模拟线上老 state 升级）：同样每条恰好出现 1 次
+        raw_state = json.loads(state_file.read_text(encoding="utf-8"))
+        for rows in raw_state.get("group_history", {}).values():
+            for row in rows:
+                row.pop("archive_id", None)
+        state_file.write_text(json.dumps(raw_state, ensure_ascii=False), encoding="utf-8")
+
+        backend3 = _FakeBackend(reply_fn=lambda _r: "ok")
+        gw3 = HermesOneBotGateway(cfg, config_mgr=self.cfg_mgr, backend=backend3,
+                                  clock=lambda: now[0], state_file=state_file, archive_file=arch_file)
+        self.addCleanup(gw3.close)
+        ws3 = _FakeWebSocket()
+        ws3.gateway = gw3
+        gw3._ws = ws3
+        now[0] += 10
+        await gw3.handle_event(self._group_ev("再问一遍", uid=ly_uid, nick="LY", at=True, mid=51))
+        prompt3 = backend3.requests[0].user_message
+        for i in range(5):
+            self.assertEqual(prompt3.count(f"重启测试消息-{i}"), 1, f"duplicated msg-{i} on legacy state restart")
 
 
 if __name__ == "__main__":

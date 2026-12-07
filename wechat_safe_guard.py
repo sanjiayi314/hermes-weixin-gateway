@@ -107,8 +107,8 @@ class LimiterConfig:
     breaker_cooldown_s: float = 1800.0  # 30 分钟
 
     def __post_init__(self) -> None:
-        if self.quiet_mode not in ("silent", "delay"):
-            raise ValueError("quiet_mode must be 'silent' or 'delay'")
+        if self.quiet_mode not in ("silent", "delay", "off"):
+            raise ValueError("quiet_mode must be 'silent', 'delay', or 'off'")
         if (self.user_cooldown_s < 0 or self.group_burst < 1 or self.group_per_minute <= 0
                 or self.group_per_hour < 1 or self.daily_quota < 1
                 or self.breaker_cooldown_s <= 0 or self.meal_think_multiplier <= 0):
@@ -198,7 +198,7 @@ class AntiBanRateLimiter:
             t = dt.time()
 
             # 1. 作息静默
-            if _in_window(t, cfg.quiet_start, cfg.quiet_end):
+            if cfg.quiet_mode != "off" and _in_window(t, cfg.quiet_start, cfg.quiet_end):
                 if cfg.quiet_mode == "delay":
                     return Decision(False, "night_delayed", _seconds_until(dt, cfg.quiet_end))
                 return Decision(False, "night_silent")
@@ -265,6 +265,19 @@ class AntiBanRateLimiter:
         with self._lock:
             return max(0.0, self._open_until - self._clock())
 
+    def update_config(self, new_cfg: LimiterConfig) -> None:
+        """热更新限流参数，保留当日已消耗配额、历史计数与熔断状态。"""
+        with self._lock:
+            now = self._clock()
+            self.cfg = new_cfg
+            new_rate = new_cfg.group_per_minute / 60.0
+            new_cap = float(new_cfg.group_burst)
+            for bucket in self._buckets.values():
+                bucket.refill(now)
+                bucket.capacity = new_cap
+                bucket.rate = new_rate
+                bucket.tokens = min(bucket.tokens, new_cap)
+
 
 # --------------------------------------------------------------------------
 # 二、拟人化时序与内容净化器
@@ -313,6 +326,9 @@ class BehaviorConfig:
     allowed_domains: Sequence[str] = ()  # 已报备域名（含其子域）
     risk_words: Sequence[str] = DEFAULT_RISK_WORDS
     link_placeholder: str = "[链接已省略]"
+    split_enabled: bool = True          # 是否启用长句自然拆分为 2 段
+    t2i_enabled: bool = True            # 超长文本是否转为图片发送
+    risk_check_enabled: bool = True     # 是否拦截内置/自定义引流风险词
 
     def __post_init__(self) -> None:
         if self.read_cps <= 0 or self.type_cps <= 0:
@@ -424,14 +440,16 @@ class HumanBehaviorSimulator:
         return again if again != norm else out
 
     def find_risk_word(self, text: str) -> Optional[str]:
+        if not self.cfg.risk_check_enabled:
+            return None
         norm = _squash(text)
         return next((w for w, nw in self._risk if nw in norm), None)
 
     # ---- 分段 ----
     def split_text(self, text: str) -> list:
-        """短文按自然句号拆为 1~2 段（取最接近中点的句界）；不足 split_min_chars 不拆。"""
+        """短文按自然句号拆为 1~2 段（取最接近中点的句界）；不足 split_min_chars 或关闭分段时不拆。"""
         text = text.strip()
-        if len(text) < self.cfg.split_min_chars:
+        if not self.cfg.split_enabled or len(text) < self.cfg.split_min_chars:
             return [text]
         sentences = [s for s in _SENTENCE_SPLIT.split(text) if s.strip()]
         if len(sentences) < 2:
@@ -461,7 +479,7 @@ class HumanBehaviorSimulator:
         if self._has_blocked_link(unicodedata.normalize("NFKC", clean)):
             return ReplyPlan(False, "obfuscated_link")
 
-        if len(clean) > self.cfg.long_text_threshold:
+        if self.cfg.t2i_enabled and len(clean) > self.cfg.long_text_threshold:
             delay_s = self.delay(len(incoming_text), len(clean), think_multiplier)
             image = None
             if self._render_cb is not None:

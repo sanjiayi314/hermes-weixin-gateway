@@ -999,6 +999,164 @@ class CronSettingsTest(_DashCase):
         gw4 = self.make_gateway(cfg)
         self.assertEqual(gw4.active_reply_prob, 0.1)
 
+    async def test_expanded_settings_config_validation_persistence_and_bridge_sync(self) -> None:
+        cfg_file = self.tmp / "config.json"
+        disk_init = dict(self.bridge_cfg)
+        disk_init["dashboard"] = {"password": PASSWORD}
+        cfg_file.write_text(json.dumps(disk_init, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.gw.config_file = cfg_file
+        sent_actions: list[tuple[str, dict[str, Any]]] = []
+
+        async def fake_call(action: str, params: dict[str, Any], timeout_s: float = 15.0) -> dict[str, Any]:
+            sent_actions.append((action, params))
+            return {"status": "ok", "data": {"applied": sorted(params.keys())}}
+
+        self.gw._ws = object()
+        self.gw.call_onebot_action = fake_call  # type: ignore[method-assign]
+        await self.login()
+
+        status, data, _ = await self.call("GET", "/api/settings")
+        self.assertEqual(status, 200)
+        self.assertTrue(data["config_writable"])
+        self.assertTrue(data["bridge_connected"])
+        self.assertIn("group_context", data["settings"])
+        self.assertIn("wake_prefixes", data["settings"])
+
+        # 禁止修改敏感/连接字段，也不允许任何非法数值导致部分修改
+        for bad in (
+            {"onebot_access_token": "evil"},
+            {"dashboard": {"password": "hack"}},
+            {"ws_port": 9999},
+            {"bot_names": []},
+            {"admin_avatar_hashes": ["not-hex!"]},
+            {"limiter": {"quiet_start": "25:99"}},
+            {"limiter": {"quiet_mode": "invalid"}},
+            {"behavior": {"think_range": [5.0, 2.0]}},
+            {"behavior": {"min_delay_s": 10.0, "max_delay_s": 5.0}},
+            {"cron_tick_interval_s": 0.5},
+            {"group_context": {"max_messages": 999}},
+        ):
+            st, _d, _ = await self.call("POST", "/api/settings/config", body=bad)
+            self.assertEqual(st, 400, bad)
+        self.assertEqual(len(sent_actions), 0)
+
+        # 合法全量更新：内存生效 + 原子写入 config.json（备份 .bak 且保留敏感键）+ 热同步到桥接
+        patch = {
+            "bot_names": ["哈基米", "小猫"],
+            "wake_prefixes": ["!", "！"],
+            "reply_on_quote_bot": False,
+            "reply_with_quote": False,
+            "reply_prefix": "[bot] ",
+            "empty_mention_reply": "在呢",
+            "active_reply": {
+                "enable": False,
+                "cooldown_s": 180,
+                "min_messages": 6,
+                "probability": 0.1,
+                "question_boost": 0.05,
+                "ignore_url_only": True,
+                "whitelist": ["demo-group"],
+            },
+            "group_context": {
+                "enable": True,
+                "max_messages": 25,
+                "always_include_recent": 10,
+                "max_age_minutes": 120,
+                "include_bot_replies": True,
+                "include_timestamps": True,
+            },
+            "limiter": {"quiet_mode": "off", "daily_quota": 500},
+            "behavior": {"allowed_domains": ["*"], "split_enabled": False, "t2i_enabled": False},
+            "cron_tick_interval_s": 120,
+        }
+        st, resp, _ = await self.call("POST", "/api/settings/config", body=patch)
+        self.assertEqual(st, 200, resp)
+        self.assertTrue(resp["config_saved"])
+        self.assertTrue(resp["bridge_synced"])
+        self.assertFalse(self.gw.active_reply_enabled)
+        self.assertEqual(self.gw.group_context_max_messages, 25)
+        self.assertEqual(self.gw.group_context_always_include_recent, 10)
+        self.assertEqual(self.gw.wake_prefixes, ["!", "！"])
+        self.assertEqual(self.gw.cron_tick_interval_s, 120.0)
+
+        # 检查磁盘 config.json 与 .bak，确认密钥完好保留且未出现在响应体中
+        self.assertTrue(cfg_file.with_name("config.json.bak").is_file())
+        saved_disk = json.loads(cfg_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved_disk["onebot_access_token"], WS_TOKEN)
+        self.assertEqual(saved_disk["dashboard"]["password"], PASSWORD)
+        self.assertFalse(saved_disk["active_reply"]["enable"])
+        self.assertEqual(saved_disk["behavior"]["allowed_domains"], ["*"])
+        self.assertNotIn(WS_TOKEN, json.dumps(resp))
+        self.assertNotIn(PASSWORD, json.dumps(resp))
+
+        # 桥接收到 reload_config 且只包含桥接相关键（绝不含密钥或纯网关字段）
+        self.assertEqual(len(sent_actions), 1)
+        act, params = sent_actions[0]
+        self.assertEqual(act, "reload_config")
+        self.assertIn("behavior", params)
+        self.assertIn("limiter", params)
+        self.assertNotIn("onebot_access_token", params)
+        self.assertNotIn("group_context", params)
+
+    async def test_settings_config_atomicity_empty_hashes_bridge_reject_and_concurrency(self) -> None:
+        cfg_file = self.tmp / "config_atomic.json"
+        disk_init = dict(self.bridge_cfg)
+        disk_init["admin_avatar_hashes"] = ["a1b2c3d4"]
+        self.gw.bridge_config["admin_avatar_hashes"] = ["a1b2c3d4"]
+        cfg_file.write_text(json.dumps(disk_init, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.gw.config_file = cfg_file
+        await self.login()
+
+        # 1) 管理员非空时禁止清空 admin_avatar_hashes
+        st, _d, _ = await self.call("POST", "/api/settings/config", body={"admin_avatar_hashes": []})
+        self.assertEqual(st, 400)
+        self.assertEqual(self.gw.get_editable_settings()["admin_avatar_hashes"], ["a1b2c3d4"])
+
+        # 2) config.json 损坏时返回 500，且内存 / bridge_config / pending_patch 均零变更（严格原子）
+        cfg_file.write_text("{corrupt-json", encoding="utf-8")
+        st, _d, _ = await self.call("POST", "/api/settings/config", body={
+            "wake_prefixes": ["!"],
+            "poll_interval_s": 2.5,
+        })
+        self.assertEqual(st, 500)
+        self.assertEqual(self.gw.wake_prefixes, [])
+        self.assertEqual(self.gw._pending_bridge_patch, {})
+
+        # 恢复有效 config.json
+        cfg_file.write_text(json.dumps(disk_init, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        # 3) 桥接在线但拒绝（旧版桥接返回 1404）：bridge_connected=True, bridge_status="rejected"，且不残留 pending 死循环
+        async def fake_reject(action: str, params: dict[str, Any], timeout_s: float = 15.0) -> dict[str, Any]:
+            return {"status": "failed", "retcode": 1404, "msg": "unsupported action: reload_config"}
+
+        self.gw._ws = object()
+        self.gw.call_onebot_action = fake_reject  # type: ignore[method-assign]
+        st, resp, _ = await self.call("POST", "/api/settings/config", body={"poll_interval_s": 1.2})
+        self.assertEqual(st, 200, resp)
+        self.assertTrue(resp["bridge_connected"])
+        self.assertFalse(resp["bridge_synced"])
+        self.assertEqual(resp["bridge_status"], "rejected")
+        self.assertEqual(self.gw._pending_bridge_patch, {})
+
+        # 4) 桥接离线：bridge_connected=False, bridge_status="disconnected"，pending 保留待重连补推
+        self.gw._ws = None
+        st, resp, _ = await self.call("POST", "/api/settings/config", body={"poll_interval_s": 1.6})
+        self.assertEqual(st, 200, resp)
+        self.assertFalse(resp["bridge_connected"])
+        self.assertEqual(resp["bridge_status"], "disconnected")
+        self.assertEqual(self.gw._pending_bridge_patch.get("poll_interval_s"), 1.6)
+
+        # 5) 并发 POST 串行化：两份互不冲突的更新均完整落盘且互不覆盖
+        r1, r2 = await asyncio.gather(
+            self.call("POST", "/api/settings/config", body={"reply_prefix": "[A] "}),
+            self.call("POST", "/api/settings/config", body={"empty_mention_reply": "在喵"}),
+        )
+        self.assertEqual(r1[0], 200)
+        self.assertEqual(r2[0], 200)
+        final_disk = json.loads(cfg_file.read_text(encoding="utf-8"))
+        self.assertEqual(final_disk["reply_prefix"], "[A] ")
+        self.assertEqual(final_disk["empty_mention_reply"], "在喵")
+
 
 class GatewayIntegrationTest(_DashCase):
     async def test_start_dashboard_from_gateway_config(self) -> None:

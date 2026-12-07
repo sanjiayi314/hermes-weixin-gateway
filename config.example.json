@@ -21,6 +21,13 @@
   ],
   "poll_interval_s": 0.8,
   "forward_all_group_messages": true,
+  "reply_on_quote_bot": true,
+  "wake_prefixes": [],
+  "reply_with_quote": true,
+  "reply_prefix": "",
+  "empty_mention_reply": "",
+  "datetime_system_prompt": true,
+  "group_name_display": true,
   "private_image_merge_s": 5.0,
   "private_text_wait_s": 2.0,
   "group_image_merge_s": 5.0,
@@ -28,11 +35,22 @@
   "max_history_messages": 30,
   "group_archive_retention_days": 90,
   "group_archive_max_per_group": 50000,
-  "active_reply": {
+  "group_context": {
     "enable": true,
-    "cooldown_s": 90.0,
-    "min_messages": 3,
-    "probability": 0.22
+    "max_messages": 20,
+    "always_include_recent": 8,
+    "max_age_minutes": 180,
+    "include_bot_replies": true,
+    "include_timestamps": true
+  },
+  "active_reply": {
+    "enable": false,
+    "cooldown_s": 120.0,
+    "min_messages": 5,
+    "probability": 0.15,
+    "question_boost": 0.12,
+    "ignore_url_only": true,
+    "whitelist": []
   },
   "dashboard": {
     "enable": true,
@@ -65,11 +83,15 @@
     ],
     "min_delay_s": 0.8,
     "max_delay_s": 4.0,
+    "t2i_enabled": true,
     "long_text_threshold": 2000,
+    "split_enabled": true,
     "split_min_chars": 150,
     "allowed_domains": [
       "github.com",
       "python.org"
-    ]
+    ],
+    "link_placeholder": "[链接已省略]",
+    "risk_check_enabled": true
   }
 }

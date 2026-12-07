@@ -247,6 +247,7 @@ class DashboardServer:
         self._pw_sha256: Optional[str] = None
         self._sessions: "collections.OrderedDict[str, dict[str, Any]]" = collections.OrderedDict()
         self._login_failures: "collections.OrderedDict[str, collections.deque[float]]" = collections.OrderedDict()
+        self._settings_lock: Optional[asyncio.Lock] = None
         self._template_cache: Optional[str] = None
         self._runner: Any = None
         self._site: Any = None
@@ -472,6 +473,7 @@ class DashboardServer:
         r.add_delete("/api/cron/{job_id}", self.h_cron_delete)
         r.add_get("/api/settings", self.h_settings)
         r.add_post("/api/settings/active-reply", self.h_active_reply)
+        r.add_post("/api/settings/config", self.h_settings_config)
         r.add_get("/api/logs", self.h_logs)
         return app
 
@@ -1339,8 +1341,14 @@ class DashboardServer:
         }
 
     async def h_settings(self, request: Any) -> Any:
-        return self._json({"ok": True, "active_reply": self.gw.active_reply_settings(),
-                           "config": self._config_summary()})
+        return self._json({
+            "ok": True,
+            "active_reply": self.gw.active_reply_settings(),
+            "config": self._config_summary(),
+            "settings": self.gw.get_editable_settings(),
+            "config_writable": bool(getattr(self.gw, "config_file", None)),
+            "bridge_connected": self.gw._ws is not None,
+        })
 
     async def h_active_reply(self, request: Any) -> Any:
         data = await self._body(request)
@@ -1357,6 +1365,53 @@ class DashboardServer:
         self.gw._save_state()
         log.info("Dashboard: active_reply -> %s", settings)
         return self._json({"ok": True, "active_reply": settings})
+
+    async def h_settings_config(self, request: Any) -> Any:
+        data = await self._body(request)
+        if self._settings_lock is None:
+            self._settings_lock = asyncio.Lock()
+        async with self._settings_lock:
+            # 1) 在事件循环线程纯校验（零副作用）
+            try:
+                validated = self.gw.validate_runtime_settings(data)
+            except ValueError as exc:
+                raise ApiError(400, str(exc)) from None
+
+            # 2) 先把文件 IO 放到工作线程原子写盘；失败时绝不修改内存或状态
+            config_saved = False
+            if getattr(self.gw, "config_file", None) is not None:
+                try:
+                    await asyncio.to_thread(self.gw._persist_config_file, validated)
+                    config_saved = True
+                except OSError as exc:
+                    log.warning("Dashboard: persist config.json failed: %r", exc)
+                    raise ApiError(500, f"写入 config.json 失败：{exc}") from None
+
+            # 3) 落盘成功后在事件循环线程安全应用内存状态、唤醒 Cron 并保存 state
+            editable, bridge_patch = self.gw.apply_validated_settings(validated, config_saved=config_saved)
+
+        bridge_synced = False
+        bridge_status = "not_needed"
+        bridge_error = ""
+        if bridge_patch:
+            bridge_synced, bridge_status, bridge_error = await self.gw.push_bridge_config(bridge_patch)
+        log.info(
+            "Dashboard: settings updated keys=%s config_saved=%s bridge_status=%s",
+            sorted(data.keys()), config_saved, bridge_status,
+        )
+        return self._json({
+            "ok": True,
+            "settings": editable,
+            "active_reply": self.gw.active_reply_settings(),
+            "config": self._config_summary(),
+            "config_saved": config_saved,
+            "config_writable": bool(getattr(self.gw, "config_file", None)),
+            "bridge_connected": self.gw._ws is not None,
+            "bridge_needed": bool(bridge_patch),
+            "bridge_synced": bridge_synced,
+            "bridge_status": bridge_status,
+            "bridge_error": bridge_error,
+        })
 
     # ------------------------------------------------------------------
     # 日志

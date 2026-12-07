@@ -7,7 +7,7 @@
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
-  const SECTIONS = ["overview", "archive", "models", "docs", "cron", "logs"];
+  const SECTIONS = ["overview", "archive", "models", "docs", "cron", "settings", "logs"];
   const MAX_DOC_BYTES = 262144;
   const DOC_NAMES = { soul: "SOUL.md", memory: "MEMORY.md", user: "USER.md" };
 
@@ -20,6 +20,7 @@
     timers: { overview: 0, logs: 0 },
     search: { params: null, offset: 0, limit: 30, total: 0, terms: [] },
     doc: { key: "soul", mtime: null, original: "", exists: false, loaded: false },
+    settings: { tab: "trigger" },
     log: { source: "gateway" },
     groupsLoaded: false,
   };
@@ -366,6 +367,7 @@
       models: loadModels,
       docs: enterDocs,
       cron: enterCron,
+      settings: enterSettings,
       logs: enterLogs,
     };
     Promise.resolve(loaders[section]()).catch(reportError);
@@ -924,43 +926,8 @@
     }
   }
 
-  function configBlock(title, value) {
-    const block = el("div", { className: "config-block" }, el("h3", { text: title }));
-    if (Array.isArray(value)) {
-      block.append(el("p", { text: value.length ? value.join("、") : "（空）" }));
-    } else if (value && typeof value === "object") {
-      const dl = el("dl", { className: "kv" });
-      kvList(dl, Object.entries(value).map(([k, v]) => [k, Array.isArray(v) ? v.join(", ") : String(v)]));
-      block.append(dl);
-    } else {
-      block.append(el("p", { text: value === null || value === undefined ? "—" : String(value) }));
-    }
-    return block;
-  }
-
-  function renderSettings(res) {
-    const ar = res.active_reply || {};
-    $("#arEnable").checked = !!ar.enable;
-    $("#arCooldown").value = ar.cooldown_s;
-    $("#arMin").value = ar.min_messages;
-    $("#arProb").value = ar.probability;
-    const c = res.config || {};
-    const box = $("#configSummary");
-    box.replaceChildren(
-      configBlock("允许的群聊", c.allowed_groups || []),
-      configBlock("管理员", c.admin_users || []),
-      configBlock("私聊白名单", c.allowed_private_users || []),
-      configBlock("机器人昵称", c.bot_names || []),
-      configBlock("群归档保留", `${c.group_archive_retention_days} 天 / 每群最多 ${c.group_archive_max_per_group} 条`),
-      configBlock("限流（limiter）", c.limiter || {}),
-      configBlock("拟人节奏（behavior）", c.behavior || {}),
-    );
-  }
-
   async function enterCron() {
-    const [cron, settings] = await Promise.all([api("/api/cron"), api("/api/settings")]);
-    renderCron(cron);
-    renderSettings(settings);
+    renderCron(await api("/api/cron"));
   }
 
   function setupCron() {
@@ -978,25 +945,450 @@
         btn.disabled = false;
       }
     });
-    $("#arForm").addEventListener("submit", async (event) => {
+  }
+
+  // ------------------------------------------------------------------
+  // 6. 系统设置（AstrBot 风格全量可编辑配置）
+  // ------------------------------------------------------------------
+
+  function parseLines(text) {
+    return String(text || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  }
+
+  function parseCommaOrLines(text) {
+    return String(text || "").split(/[\r\n,，]+/).map((s) => s.trim()).filter(Boolean);
+  }
+
+  function selectSettingsTab(key, { focus = false } = {}) {
+    state.settings.tab = key;
+    for (const tab of $$("#settingsTabs [role=tab]")) {
+      const on = tab.dataset.stab === key;
+      tab.setAttribute("aria-selected", String(on));
+      tab.tabIndex = on ? 0 : -1;
+      if (on) {
+        tab.scrollIntoView({ block: "nearest", inline: "nearest" });
+        if (focus) tab.focus();
+      }
+    }
+    for (const panel of $$("#sec-settings [role=tabpanel]")) {
+      const on = panel.dataset.spanel === key;
+      if (on) panel.removeAttribute("hidden");
+      else panel.setAttribute("hidden", "until-found");
+    }
+  }
+
+  function renderSyncState(meta) {
+    const badgeEl = $("#setSyncState");
+    const writable = !!meta.config_writable;
+    const connected = !!meta.bridge_connected;
+    if (writable && connected) {
+      badgeEl.textContent = "config.json 可写入 · 桥接在线热同步";
+      badgeEl.className = "badge ok";
+    } else if (writable) {
+      badgeEl.textContent = "config.json 可写入 · 桥接离线（重连同步）";
+      badgeEl.className = "badge warn";
+    } else if (connected) {
+      badgeEl.textContent = "仅内存生效 · 桥接在线热同步";
+      badgeEl.className = "badge warn";
+    } else {
+      badgeEl.textContent = "仅内存生效 · 桥接离线";
+      badgeEl.className = "badge";
+    }
+  }
+
+  function renderObservedHashes(hashesObj) {
+    const box = $("#observedHashChips");
+    box.replaceChildren();
+    const entries = Object.entries(hashesObj || {});
+    if (!entries.length) {
+      box.append(el("span", { className: "muted small", text: "暂无观测（先在群里发一条消息）" }));
+      return;
+    }
+    for (const [nick, hash] of entries) {
+      box.append(el("button", {
+        className: "btn small mono",
+        text: `+ ${nick}: ${hash}`,
+        attrs: { type: "button", title: `将 ${hash} 加入管理员头像哈希` },
+        on: {
+          click: () => {
+            const area = $("#setAdminHashes");
+            const cur = parseLines(area.value).map((h) => h.toLowerCase());
+            const low = String(hash || "").trim().toLowerCase();
+            if (!low) return;
+            if (!cur.includes(low)) {
+              cur.push(low);
+              area.value = cur.join("\n");
+              toast(`已填入 ${nick} 的头像哈希 ${low}，点击下方保存生效`);
+            } else {
+              toast(`头像哈希 ${low} 已在列表中`);
+            }
+          },
+        },
+      }));
+    }
+  }
+
+  function renderFullSettings(res) {
+    renderSyncState(res);
+    const s = res.settings || {};
+    const ar = s.active_reply || {};
+    const gc = s.group_context || {};
+    const lim = s.limiter || {};
+    const beh = s.behavior || {};
+
+    // Tab 1: 触发与插话
+    $("#setArEnable").checked = !!ar.enable;
+    $("#setArCooldown").value = ar.cooldown_s ?? 90;
+    $("#setArMin").value = ar.min_messages ?? 3;
+    $("#setArProb").value = ar.probability ?? 0.22;
+    $("#setArBoost").value = ar.question_boost ?? 0.18;
+    $("#setArIgnoreNoise").checked = ar.ignore_url_only !== false;
+    $("#setArWhitelist").value = (ar.whitelist || []).join("\n");
+    $("#setBotNames").value = (s.bot_names || []).join("\n");
+    $("#setWakePrefixes").value = (s.wake_prefixes || []).join(", ");
+    $("#setFwdAll").checked = !!s.forward_all_group_messages;
+    $("#setReplyOnQuote").checked = s.reply_on_quote_bot !== false;
+    $("#setReplyWithQuote").checked = s.reply_with_quote !== false;
+    $("#setReplyPrefix").value = s.reply_prefix || "";
+    $("#setEmptyMention").value = s.empty_mention_reply || "";
+
+    // Tab 2: 群上下文与记忆
+    $("#setGcEnable").checked = gc.enable !== false;
+    $("#setGcMax").value = gc.max_messages ?? 20;
+    $("#setGcAlways").value = gc.always_include_recent ?? 8;
+    $("#setGcMaxAge").value = gc.max_age_minutes ?? 180;
+    $("#setGcIncludeBot").checked = gc.include_bot_replies !== false;
+    $("#setGcTimestamps").checked = gc.include_timestamps !== false;
+    $("#setGroupNameDisplay").checked = s.group_name_display !== false;
+    $("#setDatetimePrompt").checked = s.datetime_system_prompt !== false;
+    $("#setMaxHistory").value = s.max_history_messages ?? 30;
+    $("#setPrivImgMerge").value = s.private_image_merge_s ?? 5.0;
+    $("#setPrivTxtWait").value = s.private_text_wait_s ?? 2.0;
+    $("#setGrpImgMerge").value = s.group_image_merge_s ?? 5.0;
+    $("#setArchDays").value = s.group_archive_retention_days ?? 90;
+    $("#setArchMax").value = s.group_archive_max_per_group ?? 50000;
+
+    // Tab 3: 白名单与权限
+    $("#setAllowedGroups").value = (s.allowed_groups || []).join("\n");
+    $("#setAllowedPrivate").value = (s.allowed_private_users || []).join("\n");
+    $("#setAdminUsers").value = (s.admin_users || []).join("\n");
+    $("#setAdminHashes").value = (s.admin_avatar_hashes || []).join("\n");
+
+    // Tab 4: 防封与限流
+    const qm = String(lim.quiet_mode || "silent");
+    for (const r of $$('#formLimiter input[name="quiet_mode"]')) r.checked = r.value === qm;
+    $("#setQuietStart").value = lim.quiet_start || "00:00";
+    $("#setQuietEnd").value = lim.quiet_end || "07:30";
+    $("#setExemptDm").checked = lim.exempt_private_admin !== false;
+    $("#setUserCd").value = lim.user_cooldown_s ?? 20;
+    $("#setGrpBurst").value = lim.group_burst ?? 3;
+    $("#setGrpPerMin").value = lim.group_per_minute ?? 4;
+    $("#setGrpPerHour").value = lim.group_per_hour ?? 60;
+    $("#setDailyQuota").value = lim.daily_quota ?? 400;
+    $("#setBreakerCd").value = lim.breaker_cooldown_s ?? 1800;
+
+    // Tab 5: 拟人节奏与安全
+    $("#setDomains").value = (beh.allowed_domains || []).join("\n");
+    $("#setLinkPh").value = beh.link_placeholder ?? "[链接已省略]";
+    $("#setRiskEnable").checked = beh.risk_check_enabled !== false;
+    $("#setRiskWords").value = (beh.risk_words || []).join("\n");
+    $("#setT2iEnable").checked = beh.t2i_enabled !== false;
+    $("#setLongThresh").value = beh.long_text_threshold ?? 300;
+    $("#setSplitEnable").checked = beh.split_enabled !== false;
+    $("#setSplitMin").value = beh.split_min_chars ?? 40;
+    $("#setPollInterval").value = s.poll_interval_s ?? 0.8;
+    $("#setReadCps").value = beh.read_cps ?? 8.0;
+    $("#setTypeCps").value = beh.type_cps ?? 4.0;
+    const tr = Array.isArray(beh.think_range) && beh.think_range.length === 2 ? beh.think_range : [1.0, 3.0];
+    $("#setThinkLo").value = tr[0];
+    $("#setThinkHi").value = tr[1];
+    $("#setMinDelay").value = beh.min_delay_s ?? 1.5;
+    $("#setMaxDelay").value = beh.max_delay_s ?? 45.0;
+    $("#setCronInterval").value = s.cron_tick_interval_s ?? 60.0;
+
+    if (Array.isArray(s.bot_names) && s.bot_names.length) {
+      $("#brandSub").textContent = `${s.bot_names.join(" / ")} · WeChat Agent`;
+    }
+  }
+
+  async function enterSettings() {
+    const [settingsRes, ovRes] = await Promise.all([
+      api("/api/settings"),
+      api("/api/overview").catch(() => null),
+    ]);
+    renderFullSettings(settingsRes);
+    renderObservedHashes(ovRes && ovRes.gateway ? ovRes.gateway.observed_avatar_hashes : {});
+    selectSettingsTab(state.settings.tab);
+  }
+
+  async function submitSettingsPatch(form, patch, label) {
+    const btn = form.querySelector('button[type="submit"]');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api("/api/settings/config", { method: "POST", body: patch });
+      renderFullSettings({
+        settings: res.settings,
+        config_writable: res.config_writable,
+        bridge_connected: !!res.bridge_connected,
+      });
+      let detail = res.config_saved ? "已写入 config.json" : "已应用到网关内存";
+      let kind = "info";
+      if (res.bridge_needed) {
+        if (res.bridge_status === "synced" || res.bridge_synced) {
+          detail += "并热同步到微信桥接";
+        } else if (res.bridge_status === "rejected") {
+          detail += `，但微信桥接拒绝热同步（${res.bridge_error || "可能是旧版桥接，需重启 wx-bridge"}）`;
+          kind = "error";
+        } else {
+          detail += `（微信桥接当前离线，重连后自动同步）`;
+        }
+      }
+      toast(`${label}已保存：${detail}`, kind);
+    } catch (err) {
+      reportError(err);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  // 与 :user-invalid 同步 aria-invalid，避免首次加载就误报红框
+  function setupFormValidation(root) {
+    const supportsUserInvalid = typeof CSS !== "undefined" && CSS.supports && CSS.supports("selector(:user-invalid)");
+    const syncField = (field) => {
+      if (!field || !field.matches || !field.matches("input, select, textarea")) return;
+      const invalid = supportsUserInvalid
+        ? field.matches(":user-invalid")
+        : field.classList.contains("user-invalid-fallback");
+      field.setAttribute("aria-invalid", invalid ? "true" : "false");
+    };
+    for (const f of root.querySelectorAll("input, select, textarea")) f.setAttribute("aria-invalid", "false");
+    root.addEventListener("blur", (e) => {
+      const t = e.target;
+      if (!t || !t.matches || !t.matches("input, select, textarea")) return;
+      if (!supportsUserInvalid) t.classList.toggle("user-invalid-fallback", !t.validity.valid);
+      syncField(t);
+    }, true);
+    root.addEventListener("change", (e) => {
+      const t = e.target;
+      if (!t || !t.matches || !t.matches("input, select, textarea")) return;
+      if (!supportsUserInvalid) t.classList.toggle("user-invalid-fallback", !t.validity.valid);
+      syncField(t);
+    }, true);
+    root.addEventListener("input", (e) => {
+      const t = e.target;
+      if (!t || !t.matches || !t.matches("input, select, textarea")) return;
+      if (!supportsUserInvalid && t.validity.valid) t.classList.remove("user-invalid-fallback");
+      syncField(t);
+    });
+    root.addEventListener("invalid", (e) => {
+      const t = e.target;
+      if (!supportsUserInvalid && t && t.classList) t.classList.add("user-invalid-fallback");
+      syncField(t);
+    }, true);
+  }
+
+  function setupSettings() {
+    const sec = $("#sec-settings");
+    setupFormValidation(sec);
+
+    const tabs = $$("#settingsTabs [role=tab]");
+    tabs.forEach((tab, i) => {
+      tab.addEventListener("click", () => selectSettingsTab(tab.dataset.stab));
+      tab.addEventListener("keydown", (event) => {
+        if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(event.key)) return;
+        event.preventDefault();
+        let idx = i;
+        if (event.key === "ArrowRight") idx = (i + 1) % tabs.length;
+        else if (event.key === "ArrowLeft") idx = (i + tabs.length - 1) % tabs.length;
+        else if (event.key === "Home") idx = 0;
+        else if (event.key === "End") idx = tabs.length - 1;
+        selectSettingsTab(tabs[idx].dataset.stab, { focus: true });
+      });
+    });
+
+    // 浏览器 Ctrl+F 命中隐藏 tab 面板内的设置项时自动切换并展示对应 tab
+    for (const panel of $$("#sec-settings [role=tabpanel]")) {
+      panel.addEventListener("beforematch", () => selectSettingsTab(panel.dataset.spanel));
+    }
+
+    $("#setReload").addEventListener("click", () => enterSettings().then(() => toast("已重新加载设置")).catch(reportError));
+    $("#btnAllowAllDomains").addEventListener("click", () => {
+      $("#setDomains").value = "*";
+      toast("已填入 *（放行全部外链），点击下方保存按钮生效");
+    });
+
+    $("#formTrigger").addEventListener("submit", async (event) => {
       event.preventDefault();
-      const body = {
-        enable: $("#arEnable").checked,
-        cooldown_s: Number($("#arCooldown").value),
-        min_messages: Number($("#arMin").value),
-        probability: Number($("#arProb").value),
-      };
-      if (!Number.isInteger(body.min_messages)) {
-        toast("最少新消息数必须是整数", "error");
+      const form = event.currentTarget;
+      const botNames = parseLines($("#setBotNames").value);
+      if (!botNames.length) {
+        toast("机器人昵称不能为空", "error");
+        $("#setBotNames").focus();
         return;
       }
-      try {
-        const res = await api("/api/settings/active-reply", { method: "POST", body });
-        renderSettings({ active_reply: res.active_reply, config: (await api("/api/settings")).config });
-        toast("自动插话设置已保存（重启后保留）");
-      } catch (err) {
-        reportError(err);
+      const minMsgs = Number($("#setArMin").value);
+      if (!Number.isInteger(minMsgs)) {
+        toast("最少间隔新消息数必须是整数", "error");
+        $("#setArMin").focus();
+        return;
       }
+      await submitSettingsPatch(form, {
+        bot_names: botNames,
+        wake_prefixes: parseCommaOrLines($("#setWakePrefixes").value),
+        forward_all_group_messages: $("#setFwdAll").checked,
+        reply_on_quote_bot: $("#setReplyOnQuote").checked,
+        reply_with_quote: $("#setReplyWithQuote").checked,
+        reply_prefix: $("#setReplyPrefix").value,
+        empty_mention_reply: $("#setEmptyMention").value.trim(),
+        active_reply: {
+          enable: $("#setArEnable").checked,
+          cooldown_s: Number($("#setArCooldown").value),
+          min_messages: minMsgs,
+          probability: Number($("#setArProb").value),
+          question_boost: Number($("#setArBoost").value),
+          ignore_url_only: $("#setArIgnoreNoise").checked,
+          whitelist: parseLines($("#setArWhitelist").value),
+        },
+      }, "触发与插话设置");
+    });
+
+    $("#formContext").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const ints = [
+        ["#setGcMax", "单轮最多注入条数"],
+        ["#setGcAlways", "保底连续窗口条数"],
+        ["#setGcMaxAge", "近期上下文最大时效"],
+        ["#setMaxHistory", "短期会话最大消息数"],
+        ["#setArchDays", "归档保留天数"],
+        ["#setArchMax", "单群最大归档条数"],
+      ];
+      for (const [sel, label] of ints) {
+        if (!Number.isInteger(Number($(sel).value))) {
+          toast(`${label}必须是整数`, "error");
+          $(sel).focus();
+          return;
+        }
+      }
+      await submitSettingsPatch(form, {
+        group_context: {
+          enable: $("#setGcEnable").checked,
+          max_messages: Number($("#setGcMax").value),
+          always_include_recent: Number($("#setGcAlways").value),
+          max_age_minutes: Number($("#setGcMaxAge").value),
+          include_bot_replies: $("#setGcIncludeBot").checked,
+          include_timestamps: $("#setGcTimestamps").checked,
+        },
+        group_name_display: $("#setGroupNameDisplay").checked,
+        datetime_system_prompt: $("#setDatetimePrompt").checked,
+        max_history_messages: Number($("#setMaxHistory").value),
+        private_image_merge_s: Number($("#setPrivImgMerge").value),
+        private_text_wait_s: Number($("#setPrivTxtWait").value),
+        group_image_merge_s: Number($("#setGrpImgMerge").value),
+        group_archive_retention_days: Number($("#setArchDays").value),
+        group_archive_max_per_group: Number($("#setArchMax").value),
+      }, "上下文与记忆设置");
+    });
+
+    $("#formAccess").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const groups = parseLines($("#setAllowedGroups").value);
+      const admins = parseLines($("#setAdminUsers").value);
+      const hashes = parseLines($("#setAdminHashes").value);
+      for (const h of hashes) {
+        if (!/^[0-9a-fA-F]{8}$/.test(h)) {
+          toast(`头像哈希 ${h} 格式无效，应为 8 位十六进制`, "error");
+          $("#setAdminHashes").focus();
+          return;
+        }
+      }
+      if (admins.length > 0 && hashes.length === 0) {
+        toast("已配置管理员昵称时必须至少保留 1 个 8 位头像哈希（防止改名冒充）", "error");
+        $("#setAdminHashes").focus();
+        return;
+      }
+      if (groups.length === 0) {
+        const ok = await confirmAction("清空「允许监听的微信群名」后，桥接将监听微信里全部打开的群聊窗口，确定继续？", "确认清空");
+        if (!ok) return;
+      }
+      await submitSettingsPatch(form, {
+        allowed_groups: groups,
+        allowed_private_users: parseLines($("#setAllowedPrivate").value),
+        admin_users: admins,
+        admin_avatar_hashes: hashes,
+      }, "白名单与权限设置");
+    });
+
+    $("#formLimiter").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const modeEl = form.querySelector('input[name="quiet_mode"]:checked');
+      const burst = Number($("#setGrpBurst").value);
+      const perHour = Number($("#setGrpPerHour").value);
+      const daily = Number($("#setDailyQuota").value);
+      if (!Number.isInteger(burst) || !Number.isInteger(perHour) || !Number.isInteger(daily)) {
+        toast("突发容量、每小时上限与每日配额必须是整数", "error");
+        return;
+      }
+      await submitSettingsPatch(form, {
+        limiter: {
+          quiet_mode: modeEl ? modeEl.value : "silent",
+          quiet_start: $("#setQuietStart").value.trim(),
+          quiet_end: $("#setQuietEnd").value.trim(),
+          exempt_private_admin: $("#setExemptDm").checked,
+          user_cooldown_s: Number($("#setUserCd").value),
+          group_burst: burst,
+          group_per_minute: Number($("#setGrpPerMin").value),
+          group_per_hour: perHour,
+          daily_quota: daily,
+          breaker_cooldown_s: Number($("#setBreakerCd").value),
+        },
+      }, "防封与限流设置");
+    });
+
+    $("#formBehavior").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const thinkLo = Number($("#setThinkLo").value);
+      const thinkHi = Number($("#setThinkHi").value);
+      const minD = Number($("#setMinDelay").value);
+      const maxD = Number($("#setMaxDelay").value);
+      const cronS = Number($("#setCronInterval").value);
+      if (thinkLo > thinkHi) {
+        toast("思考最短耗时不能大于最长耗时", "error");
+        $("#setThinkLo").focus();
+        return;
+      }
+      if (minD > maxD) {
+        toast("最小发送延迟不能大于最大发送延迟", "error");
+        $("#setMinDelay").focus();
+        return;
+      }
+      if (cronS > 0 && cronS < 1) {
+        toast("Cron 巡检间隔需为 0（关闭）或 >= 1 秒", "error");
+        $("#setCronInterval").focus();
+        return;
+      }
+      await submitSettingsPatch(form, {
+        poll_interval_s: Number($("#setPollInterval").value),
+        cron_tick_interval_s: cronS,
+        behavior: {
+          allowed_domains: parseLines($("#setDomains").value),
+          link_placeholder: $("#setLinkPh").value,
+          risk_check_enabled: $("#setRiskEnable").checked,
+          risk_words: parseLines($("#setRiskWords").value),
+          t2i_enabled: $("#setT2iEnable").checked,
+          long_text_threshold: Number($("#setLongThresh").value),
+          split_enabled: $("#setSplitEnable").checked,
+          split_min_chars: Number($("#setSplitMin").value),
+          read_cps: Number($("#setReadCps").value),
+          type_cps: Number($("#setTypeCps").value),
+          think_range: [thinkLo, thinkHi],
+          min_delay_s: minD,
+          max_delay_s: maxD,
+        },
+      }, "拟人节奏与安全设置");
     });
   }
 
@@ -1081,6 +1473,7 @@
     setupModels();
     setupDocs();
     setupCron();
+    setupSettings();
     setupLogs();
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible" && state.authed && state.section === "overview") {

@@ -1243,6 +1243,57 @@ class QuoteReplyTest(unittest.TestCase):
         self.assertTrue(any(seg.get("type") == "image" and seg["data"]["file"] == "base64://QUFB"
                             for seg in events[0]["message"]))
 
+    def test_reply_on_quote_bot_false_and_reload_config_action(self):
+        d = FakeWeChat()
+        d.add_window(1, "测试群", ["张三: 早"])
+        br = make_bridge(d)
+        br.reply_on_quote_bot = False
+        br.forward_all_group_messages = True
+        br.poll_once()
+        d.say(1, "李四: 同意\n引用 哈基米 的消息 : 早上好")
+        events = br.poll_once()
+        self.assertEqual(len(events), 1)
+        # reply_on_quote_bot=False 时仅作为普通无 @ 群消息转发，不再自动视同 @ 唤醒
+        self.assertFalse(any(seg.get("type") == "at" for seg in events[0]["message"]))
+
+        # reload_config 热更新全部桥接参数
+        resp = br.handle_action({
+            "action": "reload_config",
+            "echo": "rc-1",
+            "params": {
+                "bot_names": ["新名字"],
+                "allowed_groups": ["新群"],
+                "allowed_private_users": ["Alice"],
+                "admin_users": ["Alice"],
+                "admin_avatar_hashes": ["AABBCCDD"],
+                "reply_on_quote_bot": True,
+                "forward_all_group_messages": False,
+                "poll_interval_s": 1.5,
+                "limiter": {"quiet_mode": "off", "daily_quota": 123},
+                "behavior": {"allowed_domains": ["*"], "split_enabled": False, "t2i_enabled": False},
+            },
+        })
+        self.assertEqual(resp["status"], "ok")
+        self.assertEqual(br.bot_names, ["新名字"])
+        self.assertEqual(br.allowed_private_users, ("Alice",))
+        self.assertEqual(br.admin_avatar_hashes, {"aabbccdd"})
+        self.assertTrue(br.reply_on_quote_bot)
+        self.assertFalse(br.forward_all_group_messages)
+        self.assertEqual(br.poll_interval_s, 1.5)
+        self.assertEqual(br.limiter.cfg.quiet_mode, "off")
+        self.assertEqual(br.limiter.cfg.daily_quota, 123)
+        self.assertTrue(br.sim._allow_all_links)
+        self.assertFalse(br.sim.cfg.split_enabled)
+
+        # 非法字段原子拒绝，不做部分修改
+        bad = br.handle_action({
+            "action": "reload_config",
+            "echo": "rc-2",
+            "params": {"bot_names": ["不该生效"], "onebot_access_token": "hacked"},
+        })
+        self.assertEqual(bad["status"], "failed")
+        self.assertEqual(br.bot_names, ["新名字"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

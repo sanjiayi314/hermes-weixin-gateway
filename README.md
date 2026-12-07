@@ -155,7 +155,7 @@ deploy/
   update_vps.sh             一键灰度更新：暂存测试 -> 备份 -> 安装 -> 健康检查 -> 失败回滚
   watchdog.sh               看门狗：微信掉线截二维码、桥接心跳卡死只重启桥接
   presets/*.example.yaml    /preset 模型组合模板（复制到 ~/.hermes/presets/ 后去掉 .example）
-test_*.py                   全量单元测试与无外网端到端测试（331 项用例）
+test_*.py                   全量单元测试与无外网端到端测试（341 项用例）
 .github/workflows/ci.yml    GitHub Actions 持续集成（单测 + JS 语法 + Shell 语法与 LF 检查）
 SECURITY.md                 安全模型、部署加固清单与漏洞反馈说明
 ```
@@ -169,15 +169,18 @@ SECURITY.md                 安全模型、部署加固清单与漏洞反馈说�
 | `onebot_access_token` | 必填随机串 | OneBot v11 反向 WS 鉴权令牌（`Authorization: Bearer`） |
 | `driver` | `"auto"` | Linux 默认 `linux`（AT-SPI2），Windows 默认 `windows`（UIA） |
 | `forward_all_group_messages` | `false` | 无 @ 的群消息也转给网关，用作短期上下文、归档与自动插话 |
+| `reply_on_quote_bot` / `reply_with_quote` | `true` / `true` | 右键引用机器人消息自动唤醒 / 群聊回复是否自动引用触发消息 |
+| `wake_prefixes` / `reply_prefix` / `empty_mention_reply` | `[]` / `""` / `""` | 自定义无 @ 唤醒前缀（如 `!`）、回复固定前缀、空 @ 快捷回复 |
+| `group_context` | 开（最多 20 条 / 保底 8 条） | 群聊近期上下文滑动窗口注入（含 `[HH:MM]` 时间戳、时效过滤、机器人自身跨窗/定时发言） |
 | `private_image_merge_s` / `private_text_wait_s` | `5.0` / `2.0` | 私聊图文合并窗口，`<=0` 关闭 |
 | `group_image_merge_s` | `5.0` | 群里 @机器人后等待同一发言人补图的合并窗口 |
 | `cron_tick_interval_s` | `60.0` | 进程内 Hermes Cron 巡检间隔，`<=0` 关闭 |
 | `group_archive_file` | `~/.hermes/wechat_group_archive.db` | 群聊长期归档 SQLite 路径，空串关闭归档与检索 |
 | `group_archive_retention_days` / `group_archive_max_per_group` | `90` / `50000` | 归档保留天数与每群上限，`0` 不限；启动时及每 1000 条裁剪 |
-| `active_reply` | 开 | 群聊无 @ 自动插话（冷却、最少消息数、概率；插话轮次永远只读） |
+| `active_reply` | 模板默认关 | 群聊无 @ 自动插话：冷却、最少消息数、基础概率、疑问加成、忽略纯链接/纯数字、群白名单（强制只读） |
 | `dashboard` | 开，`127.0.0.1:6185` | 内嵌 Web 管理面板配置，详见下方「Web 管理面板」 |
-| `limiter` | — | 夜间静默、单人冷却、群令牌桶、日配额；`exempt_private_admin` 放行管理员私聊 |
-| `behavior` | — | 阅读/打字速度、随机延迟、长文转图阈值、外链白名单（`allowed_domains: ["*"]` 放行全部外链） |
+| `limiter` | — | 夜间静默（`silent`/`delay`/`off`）、单人冷却、群令牌桶、日配额、熔断冷却；`exempt_private_admin` 放行管理员私聊 |
+| `behavior` | — | 阅读/打字速度、随机延迟、长文转图开关与阈值（`t2i_enabled`）、分段开关与阈值（`split_enabled`）、外链白名单（`allowed_domains: ["*"]` 放行全部外链）、风险词拦截 |
 
 > 模型配置保存在 `~/.hermes/config.yaml`，API Key 保存在 `~/.hermes/.env`，均独立于本仓库。
 
@@ -231,7 +234,7 @@ SECURITY.md                 安全模型、部署加固清单与漏洞反馈说�
 
 ## 内嵌 Web 管理面板（Dashboard）
 
-网关进程内置管理面板（`dashboard_server.py` + `dashboard_ui/`，零构建、零 CDN、静态审计零 `innerHTML`），与 OneBot WS 共享事件循环，支持查看运行状态与扫码二维码、停止/清空会话、检索群聊归档、切换模型/预设、编辑 `SOUL.md` / `MEMORY.md` / `USER.md`、管理 Cron 任务、调整自动插话参数与查看脱敏日志。
+网关进程内置管理面板（`dashboard_server.py` + `dashboard_ui/`，零构建、零 CDN、静态审计零 `innerHTML`），与 OneBot WS 共享事件循环，支持查看运行状态与扫码二维码、停止/清空会话、检索群聊归档、切换模型/预设、编辑 `SOUL.md` / `MEMORY.md` / `USER.md`、管理 Cron 任务、查看脱敏日志，以及内置 **5 大类系统设置中心**（触发与插话、群上下文与记忆、白名单与权限、防封与限流、拟人节奏与安全）：保存后自动备份并原子写回 `config.json`（保留原密钥与未修改项），同时经 OneBot `reload_config` 零重启热同步到 `wx-bridge`。
 
 - **本地访问**：启动网关后打开 `http://127.0.0.1:6185`。
 - **VPS 访问（推荐 SSH 隧道）**：面板默认仅绑定 `127.0.0.1`，通过隧道映射后在本机访问 `http://127.0.0.1:6185`：
@@ -273,7 +276,7 @@ VPS_HOST=ubuntu@<你的VPS地址> ./deploy/update_vps.sh
 
 ## 测试与持续集成
 
-全套 331 项单元与端到端测试无需 GUI、无需外网、无需真实 LLM 即可在几秒内完成：
+全套 341 项单元与端到端测试无需 GUI、无需外网、无需真实 LLM 即可在几秒内完成：
 
 ```bash
 python -W error -m unittest discover -s . -p "test_*.py" -v

@@ -49,7 +49,8 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
       <li><a href="#archive" data-nav="archive">群聊记录搜索</a></li>
       <li><a href="#models" data-nav="models">模型与预设</a></li>
       <li><a href="#docs" data-nav="docs">记忆与人设</a></li>
-      <li><a href="#cron" data-nav="cron">定时任务与设置</a></li>
+      <li><a href="#cron" data-nav="cron">定时任务</a></li>
+      <li><a href="#settings" data-nav="settings">系统设置</a></li>
       <li><a href="#logs" data-nav="logs">运行日志</a></li>
     </ul>
     <div class="sidebar-foot">
@@ -209,13 +210,18 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
       </div>
     </section>
 
-    <!-- 5. 定时任务与设置 -->
+    <!-- 5. 定时任务 -->
     <section id="sec-cron" class="section" data-section="cron" aria-labelledby="h-cron-sec" hidden>
-      <div class="section-head"><h1 id="h-cron-sec">定时任务与设置</h1></div>
+      <div class="section-head">
+        <h1 id="h-cron-sec">定时任务</h1>
+        <div class="head-actions">
+          <a class="btn" href="#settings">前往系统设置</a>
+          <button id="cronTick" class="btn primary" type="button">立即巡检</button>
+        </div>
+      </div>
       <div class="card">
         <div class="card-head">
-          <h2 id="h-cron">定时任务</h2>
-          <button id="cronTick" class="btn primary" type="button">立即巡检</button>
+          <h2 id="h-cron">Hermes Cron 状态与任务</h2>
         </div>
         <dl id="cronStatus" class="kv kv-inline"></dl>
         <p id="cronNote" class="muted small"></p>
@@ -226,32 +232,348 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
           </table>
         </div>
       </div>
-      <div class="grid-2">
-        <div class="card">
-          <h2>群聊自动插话</h2>
-          <form id="arForm" class="stack">
-            <label class="check"><input id="arEnable" type="checkbox"> <span>启用无 @ 自动插话（强制只读工具集）</span></label>
-            <label class="field"><span>冷却时间（秒）</span><input id="arCooldown" type="number" min="0" max="86400" step="any" required></label>
-            <label class="field"><span>最少新消息数</span><input id="arMin" type="number" min="0" max="500" step="1" required></label>
-            <label class="field"><span>插话概率（0 到 1）</span><input id="arProb" type="number" min="0" max="1" step="0.01" required></label>
-            <div class="form-actions"><button class="btn primary" type="submit">保存</button></div>
-          </form>
-        </div>
-        <div class="card">
-          <h2 id="h-theme">外观主题</h2>
-          <div id="themeGroup" class="segmented" role="radiogroup" aria-labelledby="h-theme">
-            <label><input type="radio" name="theme" value="system"> <span id="themeSystemLabel">跟随系统</span></label>
-            <label><input type="radio" name="theme" value="light"> <span>浅色</span></label>
-            <label><input type="radio" name="theme" value="dark"> <span>深色</span></label>
-          </div>
-          <h2>防封与限流（只读）</h2>
-          <p class="muted small">来自 config.json，修改后需重启服务生效。</p>
-          <div id="configSummary"></div>
+      <div class="card">
+        <h2 id="h-theme">外观主题</h2>
+        <div id="themeGroup" class="segmented" role="radiogroup" aria-labelledby="h-theme">
+          <label><input type="radio" name="theme" value="system"> <span id="themeSystemLabel">跟随系统</span></label>
+          <label><input type="radio" name="theme" value="light"> <span>浅色</span></label>
+          <label><input type="radio" name="theme" value="dark"> <span>深色</span></label>
         </div>
       </div>
     </section>
 
-    <!-- 6. 运行日志 -->
+    <!-- 6. 系统设置（AstrBot 风格全量可配置中心） -->
+    <section id="sec-settings" class="section" data-section="settings" aria-labelledby="h-settings" hidden>
+      <div class="section-head">
+        <h1 id="h-settings">系统设置</h1>
+        <div class="head-actions">
+          <span id="setSyncState" class="badge"></span>
+          <button id="setReload" class="btn" type="button">重新加载</button>
+        </div>
+      </div>
+
+      <div class="card settings-shell">
+        <div id="settingsTabs" class="tabs tabs-scroll" role="tablist" aria-label="设置分类">
+          <button id="stab-trigger" role="tab" type="button" data-stab="trigger" aria-selected="true">触发与插话</button>
+          <button id="stab-context" role="tab" type="button" data-stab="context" aria-selected="false" tabindex="-1">群上下文与记忆</button>
+          <button id="stab-access" role="tab" type="button" data-stab="access" aria-selected="false" tabindex="-1">白名单与权限</button>
+          <button id="stab-limiter" role="tab" type="button" data-stab="limiter" aria-selected="false" tabindex="-1">防封与限流</button>
+          <button id="stab-behavior" role="tab" type="button" data-stab="behavior" aria-selected="false" tabindex="-1">拟人节奏与安全</button>
+        </div>
+
+        <!-- Tab 1: 触发与插话 -->
+        <div id="spanel-trigger" role="tabpanel" aria-labelledby="stab-trigger" data-spanel="trigger">
+          <div class="tab-panel-body">
+            <form id="formTrigger" class="stack" aria-labelledby="stab-trigger">
+              <fieldset class="fieldset">
+                <legend>群聊无 @ 自动插话（Active Reply）</legend>
+                <p class="hint">不想在不 @ 机器人时被频繁打断，直接取消勾选下方开关即可（关闭后仅在 @、引用机器人或命中唤醒前缀时回复）。</p>
+                <label class="check"><input id="setArEnable" name="ar_enable" type="checkbox"> <span>启用无 @ 自动插话（强制只读工具集）</span></label>
+                <div class="form-grid">
+                  <label class="field"><span>冷却时间（秒）</span>
+                    <input id="setArCooldown" name="ar_cooldown_s" type="number" min="0" max="86400" step="any" required>
+                  </label>
+                  <label class="field"><span>最少间隔新消息数</span>
+                    <input id="setArMin" name="ar_min_messages" type="number" min="0" max="500" step="1" required>
+                  </label>
+                  <label class="field"><span>基础插话概率（0 - 1）</span>
+                    <input id="setArProb" name="ar_probability" type="number" min="0" max="1" step="0.01" required>
+                  </label>
+                  <label class="field"><span>疑问词加成概率（0 - 1）</span>
+                    <input id="setArBoost" name="ar_question_boost" type="number" min="0" max="1" step="0.01" required>
+                  </label>
+                </div>
+                <label class="check"><input id="setArIgnoreNoise" name="ar_ignore_url_only" type="checkbox"> <span>忽略纯链接、纯数字取餐码和纯图片占位，避免误插话</span></label>
+                <label class="field">
+                  <span>允许自动插话的群聊白名单（每行一个完整群名或群 ID，精确匹配；留空或 <code>*</code> = 全部群）</span>
+                  <textarea id="setArWhitelist" name="ar_whitelist" class="compact-area" rows="2" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="留空表示所有已连接群聊"></textarea>
+                </label>
+              </fieldset>
+
+              <fieldset class="fieldset">
+                <legend>唤醒与回复方式</legend>
+                <div class="form-grid">
+                  <label class="field">
+                    <span>机器人昵称 / @ 触发名（每行一个，至少 1 个）</span>
+                    <textarea id="setBotNames" name="bot_names" class="compact-area" rows="2" required autocorrect="off" autocapitalize="none" spellcheck="false"></textarea>
+                  </label>
+                  <label class="field">
+                    <span>自定义唤醒前缀（逗号分隔，如 <code>!, ！</code>，需开启下方「转发所有无 @ 群消息」，避免使用常见汉字）</span>
+                    <input id="setWakePrefixes" name="wake_prefixes" type="text" maxlength="160" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="例如：!, ！">
+                  </label>
+                </div>
+                <div class="check-group">
+                  <label class="check"><input id="setFwdAll" name="forward_all_group_messages" type="checkbox"> <span>转发所有无 @ 群消息给网关（用于上下文感知、归档与自动插话）</span></label>
+                  <label class="check"><input id="setReplyOnQuote" name="reply_on_quote_bot" type="checkbox"> <span>群友右键引用机器人消息时自动视同 @ 唤醒</span></label>
+                  <label class="check"><input id="setReplyWithQuote" name="reply_with_quote" type="checkbox"> <span>群聊回复时自动引用触发消息</span></label>
+                </div>
+                <div class="form-grid">
+                  <label class="field">
+                    <span>回复固定前缀（可选，最多 40 字）</span>
+                    <input id="setReplyPrefix" name="reply_prefix" type="text" maxlength="40" placeholder="留空不加前缀">
+                  </label>
+                  <label class="field">
+                    <span>空 @ 快捷回复（仅 @ 无正文时回复，留空忽略）</span>
+                    <input id="setEmptyMention" name="empty_mention_reply" type="text" maxlength="200" placeholder="例如：找本喵干嘛？直接说事喵~">
+                  </label>
+                </div>
+              </fieldset>
+
+              <div class="form-actions">
+                <button class="btn primary" type="submit">保存触发与插话设置</button>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <!-- Tab 2: 群上下文与记忆 -->
+        <div id="spanel-context" role="tabpanel" aria-labelledby="stab-context" data-spanel="context" hidden="until-found">
+          <div class="tab-panel-body">
+            <form id="formContext" class="stack" aria-labelledby="stab-context">
+              <fieldset class="fieldset">
+                <legend>群聊上下文注入（Group Context）</legend>
+                <p class="hint">每次在群里回复前，自动附带按时间顺序排列的近期聊天记录（不会因插话或重启丢光上下文，且包含机器人自己发到群里的内容）。</p>
+                <label class="check"><input id="setGcEnable" name="gc_enable" type="checkbox"> <span>开启群聊近期上下文注入</span></label>
+                <div class="form-grid">
+                  <label class="field"><span>单轮最多注入条数（0 - 100）</span>
+                    <input id="setGcMax" name="gc_max_messages" type="number" min="0" max="100" step="1" required>
+                  </label>
+                  <label class="field"><span>保底近期连续窗口条数（0 - 50）</span>
+                    <input id="setGcAlways" name="gc_always_include_recent" type="number" min="0" max="50" step="1" required>
+                  </label>
+                  <label class="field"><span>近期上下文最大时效（分钟，0 = 不限）</span>
+                    <input id="setGcMaxAge" name="gc_max_age_minutes" type="number" min="0" max="10080" step="1" required>
+                  </label>
+                </div>
+                <div class="check-group">
+                  <label class="check"><input id="setGcIncludeBot" name="gc_include_bot_replies" type="checkbox"> <span>包含机器人本群发言（含私聊跨窗发群与定时推送）</span></label>
+                  <label class="check"><input id="setGcTimestamps" name="gc_include_timestamps" type="checkbox"> <span>每条群上下文附带 [HH:MM] 时间戳</span></label>
+                  <label class="check"><input id="setGroupNameDisplay" name="group_name_display" type="checkbox"> <span>上下文标题显示当前群名</span></label>
+                  <label class="check"><input id="setDatetimePrompt" name="datetime_system_prompt" type="checkbox"> <span>向系统提示注入当前本地日期与时间</span></label>
+                </div>
+              </fieldset>
+
+              <fieldset class="fieldset">
+                <legend>短期会话、图文合并与归档保留</legend>
+                <div class="form-grid">
+                  <label class="field"><span>短期会话最大消息数（2 - 200）</span>
+                    <input id="setMaxHistory" name="max_history_messages" type="number" min="2" max="200" step="1" required>
+                  </label>
+                  <label class="field"><span>私聊先图后文合并窗口（秒，0 = 关）</span>
+                    <input id="setPrivImgMerge" name="private_image_merge_s" type="number" min="0" max="60" step="0.1" required>
+                  </label>
+                  <label class="field"><span>私聊先文后图合并窗口（秒，0 = 关）</span>
+                    <input id="setPrivTxtWait" name="private_text_wait_s" type="number" min="0" max="60" step="0.1" required>
+                  </label>
+                  <label class="field"><span>群聊 @ 后补图合并窗口（秒，0 = 关）</span>
+                    <input id="setGrpImgMerge" name="group_image_merge_s" type="number" min="0" max="60" step="0.1" required>
+                  </label>
+                  <label class="field"><span>SQLite 归档保留天数（0 = 永久）</span>
+                    <input id="setArchDays" name="group_archive_retention_days" type="number" min="0" max="3650" step="1" required>
+                  </label>
+                  <label class="field"><span>单群最大归档条数（0 = 不限）</span>
+                    <input id="setArchMax" name="group_archive_max_per_group" type="number" min="0" max="500000" step="100" required>
+                  </label>
+                </div>
+              </fieldset>
+
+              <div class="form-actions">
+                <button class="btn primary" type="submit">保存上下文与记忆设置</button>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <!-- Tab 3: 白名单与权限 -->
+        <div id="spanel-access" role="tabpanel" aria-labelledby="stab-access" data-spanel="access" hidden="until-found">
+          <div class="tab-panel-body">
+            <form id="formAccess" class="stack" aria-labelledby="stab-access">
+              <fieldset class="fieldset">
+                <legend>监听群聊与私聊白名单</legend>
+                <div class="form-grid">
+                  <label class="field">
+                    <span>允许监听的微信群名（每行一个，留空 = 全部打开的群）</span>
+                    <textarea id="setAllowedGroups" name="allowed_groups" class="compact-area" rows="4" autocorrect="off" autocapitalize="none" spellcheck="false"></textarea>
+                  </label>
+                  <label class="field">
+                    <span>私聊白名单联系人昵称（每行一个，<code>*</code> = 全部）</span>
+                    <textarea id="setAllowedPrivate" name="allowed_private_users" class="compact-area" rows="4" autocorrect="off" autocapitalize="none" spellcheck="false"></textarea>
+                  </label>
+                </div>
+              </fieldset>
+
+              <fieldset class="fieldset">
+                <legend>管理员与头像哈希双重校验</legend>
+                <p class="hint">配置了管理员昵称时必须至少保留 1 个 8 位头像哈希（面板会拦截清空操作），确保群内仅同时命中昵称与头像哈希的成员获得管理员权限，改名冒充自动降级为普通群友。</p>
+                <div class="form-grid">
+                  <label class="field">
+                    <span>管理员微信昵称（每行一个）</span>
+                    <textarea id="setAdminUsers" name="admin_users" class="compact-area" rows="3" autocorrect="off" autocapitalize="none" spellcheck="false"></textarea>
+                  </label>
+                  <label class="field">
+                    <span>管理员 8 位头像哈希（每行一个 8 位十六进制）</span>
+                    <textarea id="setAdminHashes" name="admin_avatar_hashes" class="compact-area mono" rows="3" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="例如：a1b2c3d4"></textarea>
+                  </label>
+                </div>
+                <div class="helper-box">
+                  <span class="muted small">最近观测到的群成员头像哈希（点击快捷填入）：</span>
+                  <div id="observedHashChips" class="chips"></div>
+                </div>
+              </fieldset>
+
+              <div class="form-actions">
+                <button class="btn primary" type="submit">保存白名单与权限设置</button>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <!-- Tab 4: 防封与限流 -->
+        <div id="spanel-limiter" role="tabpanel" aria-labelledby="stab-limiter" data-spanel="limiter" hidden="until-found">
+          <div class="tab-panel-body">
+            <form id="formLimiter" class="stack" aria-labelledby="stab-limiter">
+              <fieldset class="fieldset">
+                <legend>夜间作息静默</legend>
+                <div class="segmented" role="radiogroup" aria-label="夜间静默策略">
+                  <label><input type="radio" name="quiet_mode" value="silent"> <span>静默丢弃（silent）</span></label>
+                  <label><input type="radio" name="quiet_mode" value="delay"> <span>延迟至醒来（delay）</span></label>
+                  <label><input type="radio" name="quiet_mode" value="off"> <span>关闭夜间静默（off）</span></label>
+                </div>
+                <div class="form-grid">
+                  <label class="field"><span>静默开始时间（HH:MM）</span>
+                    <input id="setQuietStart" name="quiet_start" type="text" required pattern="^(?:[01]\d|2[0-3]):[0-5]\d$" placeholder="01:00" autocorrect="off" autocapitalize="none" spellcheck="false">
+                  </label>
+                  <label class="field"><span>静默结束时间（HH:MM）</span>
+                    <input id="setQuietEnd" name="quiet_end" type="text" required pattern="^(?:[01]\d|2[0-3]):[0-5]\d$" placeholder="07:30" autocorrect="off" autocapitalize="none" spellcheck="false">
+                  </label>
+                </div>
+                <label class="check"><input id="setExemptDm" name="exempt_private_admin" type="checkbox"> <span>管理员私聊豁免夜间静默</span></label>
+              </fieldset>
+
+              <fieldset class="fieldset">
+                <legend>频率配额与风控熔断</legend>
+                <div class="form-grid">
+                  <label class="field"><span>单用户冷却（秒）</span>
+                    <input id="setUserCd" name="user_cooldown_s" type="number" min="0" max="3600" step="0.5" required>
+                  </label>
+                  <label class="field"><span>单群突发容量（条）</span>
+                    <input id="setGrpBurst" name="group_burst" type="number" min="1" max="100" step="1" required>
+                  </label>
+                  <label class="field"><span>单群每分钟均值（条/分）</span>
+                    <input id="setGrpPerMin" name="group_per_minute" type="number" min="0.1" max="120" step="0.1" required>
+                  </label>
+                  <label class="field"><span>单群每小时硬上限（条）</span>
+                    <input id="setGrpPerHour" name="group_per_hour" type="number" min="1" max="5000" step="1" required>
+                  </label>
+                  <label class="field"><span>全局每日配额（条）</span>
+                    <input id="setDailyQuota" name="daily_quota" type="number" min="1" max="50000" step="1" required>
+                  </label>
+                  <label class="field"><span>风控熔断冷却（秒）</span>
+                    <input id="setBreakerCd" name="breaker_cooldown_s" type="number" min="10" max="86400" step="10" required>
+                  </label>
+                </div>
+              </fieldset>
+
+              <div class="form-actions">
+                <button class="btn primary" type="submit">保存防封与限流设置</button>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <!-- Tab 5: 拟人节奏与安全 -->
+        <div id="spanel-behavior" role="tabpanel" aria-labelledby="stab-behavior" data-spanel="behavior" hidden="until-found">
+          <div class="tab-panel-body">
+            <form id="formBehavior" class="stack" aria-labelledby="stab-behavior">
+              <fieldset class="fieldset">
+                <legend>外链白名单与内容安全</legend>
+                <div class="form-grid">
+                  <label class="field">
+                    <span>允许保留的外链域名（每行一个；填 <code>*</code> 放行全部外链）</span>
+                    <textarea id="setDomains" name="allowed_domains" class="compact-area mono" rows="3" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="* 或 github.com"></textarea>
+                  </label>
+                  <div class="stack">
+                    <label class="field">
+                      <span>被拦截外链替换文本</span>
+                      <input id="setLinkPh" name="link_placeholder" type="text" maxlength="64" placeholder="[链接已省略]">
+                    </label>
+                    <div class="inline-actions">
+                      <button id="btnAllowAllDomains" class="btn small" type="button">放行全部外链（*）</button>
+                    </div>
+                  </div>
+                </div>
+                <label class="check"><input id="setRiskEnable" name="risk_check_enabled" type="checkbox"> <span>启用引流/违规风险词拦截</span></label>
+                <details class="disclosure">
+                  <summary>自定义风险拦截词列表（每行一个）</summary>
+                  <div class="disclosure-body">
+                    <label class="field">
+                      <span>命中任意词将拦截该条回复</span>
+                      <textarea id="setRiskWords" name="risk_words" class="compact-area" rows="4" spellcheck="false"></textarea>
+                    </label>
+                  </div>
+                </details>
+              </fieldset>
+
+              <fieldset class="fieldset">
+                <legend>长文转图与分段发送</legend>
+                <div class="form-grid">
+                  <div class="stack">
+                    <label class="check"><input id="setT2iEnable" name="t2i_enabled" type="checkbox"> <span>超长回复自动转为图片发送（T2I）</span></label>
+                    <label class="field"><span>长文转图字数阈值</span>
+                      <input id="setLongThresh" name="long_text_threshold" type="number" min="10" max="50000" step="10" required>
+                    </label>
+                  </div>
+                  <div class="stack">
+                    <label class="check"><input id="setSplitEnable" name="split_enabled" type="checkbox"> <span>启用自然句界分段发送（1~2 段）</span></label>
+                    <label class="field"><span>触发分段最少字数</span>
+                      <input id="setSplitMin" name="split_min_chars" type="number" min="0" max="10000" step="10" required>
+                    </label>
+                  </div>
+                </div>
+              </fieldset>
+
+              <details class="disclosure">
+                <summary>高级：拟人阅读/打字速度、轮询间隔与 Cron 周期</summary>
+                <div class="disclosure-body">
+                  <div class="form-grid">
+                    <label class="field"><span>微信窗口轮询间隔（秒）</span>
+                      <input id="setPollInterval" name="poll_interval_s" type="number" min="0.2" max="60" step="0.1" required>
+                    </label>
+                    <label class="field"><span>阅读速度（字/秒）</span>
+                      <input id="setReadCps" name="read_cps" type="number" min="0.5" max="200" step="0.5" required>
+                    </label>
+                    <label class="field"><span>打字速度（字/秒）</span>
+                      <input id="setTypeCps" name="type_cps" type="number" min="0.5" max="200" step="0.5" required>
+                    </label>
+                    <label class="field"><span>思考最短耗时（秒）</span>
+                      <input id="setThinkLo" name="think_lo" type="number" min="0" max="60" step="0.1" required>
+                    </label>
+                    <label class="field"><span>思考最长耗时（秒）</span>
+                      <input id="setThinkHi" name="think_hi" type="number" min="0" max="60" step="0.1" required>
+                    </label>
+                    <label class="field"><span>最小发送延迟（秒）</span>
+                      <input id="setMinDelay" name="min_delay_s" type="number" min="0" max="120" step="0.1" required>
+                    </label>
+                    <label class="field"><span>最大发送延迟（秒）</span>
+                      <input id="setMaxDelay" name="max_delay_s" type="number" min="0" max="300" step="0.5" required>
+                    </label>
+                    <label class="field"><span>进程内 Cron 巡检间隔（秒，0 = 关）</span>
+                      <input id="setCronInterval" name="cron_tick_interval_s" type="number" min="0" max="86400" step="1" required>
+                    </label>
+                  </div>
+                </div>
+              </details>
+
+              <div class="form-actions">
+                <button class="btn primary" type="submit">保存拟人节奏与安全设置</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 7. 运行日志 -->
     <section id="sec-logs" class="section" data-section="logs" aria-labelledby="h-logs" hidden>
       <div class="section-head"><h1 id="h-logs">运行日志</h1></div>
       <div class="card">
