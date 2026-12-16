@@ -23,15 +23,18 @@ except Exception:
 # 局限：AstrBot 若开启"分段回复"，会对同一用户连续调用多次 send_group_msg，
 # 后几次会被 user_cooldown_s 拦截。请在 AstrBot 中关闭分段回复，由本桥按 split_min_chars 自行拆分。
 import asyncio
+import collections
 import contextlib
 import difflib
 import hashlib
 import json
 import logging
 from logging.handlers import RotatingFileHandler
+import math
 import os
 import queue
 import re
+import secrets
 import struct
 import sys
 import tempfile
@@ -200,7 +203,56 @@ class ChatItem(NamedTuple):
     is_own: bool = False   # 气泡位于列表右侧，即本机发出
     sender: str = ""       # 视觉/缓存识别到的群友昵称
     image_b64: str = ""    # 群友发出的「图片」气泡缩略图 base64://...（自动忽略「动画表情」）
-    avatar_hash: str = ""  # 左侧头像 8x8 视觉哈希（供管理员群聊防改名冒充校验）
+    avatar_hash: str = ""  # 左侧头像 8x8 视觉哈希（旧版 8 位 md5，供管理员群聊防改名冒充校验）
+    avatar_dhash: str = "" # 左侧头像 64 位 dHash "d:<16hex>"（汉明容差比对；头像被视口裁掉时为空）
+
+
+def _strict_bool(val: Any, default: bool = False) -> bool:
+    """安全开关的严格布尔解析：只认真正的 bool，字符串 "false"/"0" 等一律回落 default。"""
+    return val if isinstance(val, bool) else default
+
+
+_AVATAR_LEGACY_RE = re.compile(r"^[0-9a-f]{8}$")
+_AVATAR_DHASH_RE = re.compile(r"^d:([0-9a-f]{16})$")
+
+
+def compute_avatar_dhash(img) -> str:
+    """64 位 dHash：灰度缩放到 9x8（LANCZOS），逐行比较相邻像素，返回 "d:<16位小写hex>"。"""
+    from PIL import Image
+    small = img.convert("L").resize((9, 8), Image.Resampling.LANCZOS)
+    px = small.tobytes()   # L 模式：每像素 1 字节，行优先
+    bits = 0
+    for y in range(8):
+        row = px[y * 9:(y + 1) * 9]
+        for x in range(8):
+            bits = (bits << 1) | (1 if row[x] > row[x + 1] else 0)
+    return f"d:{bits:016x}"
+
+
+def avatar_hash_matches(observed_hashes: Sequence[str], allowed: set, *, max_hamming: int = 6) -> bool:
+    """观测到的头像哈希是否命中白名单。allowed 为空一律 False（绝不凭空放行）。
+
+    allowed 中的 "d:<16hex>" 与观测到的 dHash 比汉明距离 <= max_hamming；
+    旧版 8 位 hex 仍做精确比对（兼容既有配置）；其他格式按小写精确比对。
+    """
+    if not allowed:
+        return False
+    obs = [str(h).strip().lower() for h in (observed_hashes or ()) if h and str(h).strip()]
+    if not obs:
+        return False
+    obs_d = [int(m.group(1), 16) for m in (_AVATAR_DHASH_RE.match(o) for o in obs) if m]
+    for raw in allowed:
+        a = str(raw).strip().lower()
+        if not a:
+            continue
+        m = _AVATAR_DHASH_RE.match(a)
+        if m:
+            av = int(m.group(1), 16)
+            if any(bin(av ^ o).count("1") <= max_hamming for o in obs_d):
+                return True
+        elif a in obs:
+            return True
+    return False
 
 
 def is_own_bubble(item_rect: Optional[Rect], list_rect: Optional[Rect]) -> bool:
@@ -309,49 +361,76 @@ def _extract_recent_keys(text: str) -> list[str]:
 class WindowMessageTracker:
     """按窗口（hwnd）保存消息时间线（最近 max_history 条），计算新增消息并过滤机器人自己发的消息。"""
 
+    # 微信虚拟列表半渲染：一瞬间只渲染出几行（线上见过 prev=434 cur=4）。短暂收缩不重置基线。
+    _RESET_SHRINK_MIN = 6      # cur 少于 min(该值, len(prev)) 才视为「疑似半渲染」
+    _RESET_MAX_STRIKES = 2     # 连续忽略这么多次后仍对不上，才真的重建基线
+    _RESET_RECOVER_MAX = 5     # 重建基线时最多把不在旧基线里的末尾几条当作恢复消息吐出
+
     def __init__(self, self_sent_ttl_s: float = 120.0, max_history: int = 500,
-                 clock: Callable[[], float] = time.time) -> None:
+                 clock: Callable[[], float] = time.time, retain_grace_s: float = 60.0) -> None:
         self.self_sent_ttl_s = self_sent_ttl_s
         self.max_history = max_history
+        self.retain_grace_s = retain_grace_s
         self._clock = clock
         self._lock = threading.Lock()
         self._prev: dict = {}
-        self._sent: dict = {}          # 归一化文本 -> [过期时间, ...]
+        self._sent: dict = {}          # 归一化文本 -> [过期时间, ...]（key=None 的全局登记）
+        self._sent_by_key: dict = {}   # key -> {归一化文本 -> [过期时间, ...]}（按窗口隔离，防跨群误吞）
         self._recent_sent: dict = {}   # 归一化文本 -> 过期时间（供判断群友是否在直接引用机器人消息）
+        self._recent_sent_by_key: dict = {}  # key -> {归一化文本 -> 过期时间}
         self._pending_images: dict = {}  # (key, out_str) -> [image_b64, ...]
         self._pending_avatars: dict = {} # (key, out_str) -> [avatar_hash, ...]
+        self._pending_dhashes: dict = {} # (key, out_str) -> [avatar_dhash, ...]
+        self._pending_recovered: dict = {}  # (key, out_str) -> 待消费的「恢复消息」计数
+        self._reset_strikes: dict[Any, int] = {}   # key -> 连续忽略的瞬态收缩次数
+        self._missing_since: dict = {}             # key -> 首次在 retain() 中缺席的时间
+        self.unaligned_count: int = 0              # 真正重建基线（unaligned rebase）的累计次数
+
+    @staticmethod
+    def _bump(table: dict, norm_key: str, exp: float) -> None:
+        if exp > table.get(norm_key, 0.0):
+            table[norm_key] = exp
 
     def _record_recent_self_sent_unlocked(self, text: str, ttl_s: float = _RECENT_SELF_SENT_TTL_S,
-                                          now: Optional[float] = None) -> None:
+                                          now: Optional[float] = None, key: Any = None) -> None:
         ts = self._clock() if now is None else now
         exp = ts + ttl_s
+        table = self._recent_sent if key is None else self._recent_sent_by_key.setdefault(key, {})
         for k in _extract_recent_keys(text):
-            if exp > self._recent_sent.get(k, 0.0):
-                self._recent_sent[k] = exp
+            self._bump(table, k, exp)
 
     # ---- 自发消息登记 ----
-    def record_recent_self_sent(self, text: str, ttl_s: float = _RECENT_SELF_SENT_TTL_S) -> None:
-        """仅登记到 _recent_sent 用于引用识别（不进入 _sent 防回环队列）。"""
+    def record_recent_self_sent(self, text: str, ttl_s: float = _RECENT_SELF_SENT_TTL_S,
+                                key: Any = None) -> None:
+        """仅登记到 _recent_sent 用于引用识别（不进入 _sent 防回环队列）。key 为窗口 hwnd，None 为全局。"""
         if not text:
             return
         now = self._clock()
         with self._lock:
             self._prune(now)
-            self._record_recent_self_sent_unlocked(text, ttl_s=ttl_s, now=now)
+            self._record_recent_self_sent_unlocked(text, ttl_s=ttl_s, now=now, key=key)
 
-    def register_self_sent(self, text: str) -> None:
-        """发送前调用。每次登记只抵消轮询里出现的一条同文本消息。"""
-        key = _norm(text)
-        if not key:
+    def register_self_sent(self, text: str, key: Any = None) -> None:
+        """发送前调用。每次登记只抵消轮询里出现的一条同文本消息。
+
+        传入 key（窗口 hwnd）时只抵消该窗口里的同文本消息，避免群 A 发出的话误吞群 B 群友的同文发言；
+        key=None 保持旧的全局行为（任何窗口都可抵消）。
+        """
+        norm = _norm(text)
+        if not norm:
             return
         now = self._clock()
         with self._lock:
             self._prune(now)
-            self._sent.setdefault(key, []).append(now + self.self_sent_ttl_s)
-            self._record_recent_self_sent_unlocked(text, now=now)
+            table = self._sent if key is None else self._sent_by_key.setdefault(key, {})
+            table.setdefault(norm, []).append(now + self.self_sent_ttl_s)
+            self._record_recent_self_sent_unlocked(text, now=now, key=key)
 
-    def is_recent_self_sent(self, text: str) -> bool:
-        """检查某段文本是否属于本机最近发出的消息（用于识别群友直接引用机器人气泡）。"""
+    def is_recent_self_sent(self, text: str, key: Any = None) -> bool:
+        """检查某段文本是否属于本机最近发出的消息（用于识别群友直接引用机器人气泡）。
+
+        指定 key 时查全局登记 + 该窗口登记；key=None 时查全局 + 所有窗口（旧行为的超集）。
+        """
         raw = (text or "").strip(_STRIP_CHARS)
         if not raw:
             return False
@@ -370,48 +449,73 @@ class WindowMessageTracker:
         now = self._clock()
         with self._lock:
             self._prune(now)
-            for cand in cands:
-                if cand in self._recent_sent:
-                    return True
+            if key is None:
+                tables = [self._recent_sent, *self._recent_sent_by_key.values()]
+            else:
+                tables = [self._recent_sent, self._recent_sent_by_key.get(key, {})]
             long_cands = [c for c in cands if len(c) >= 4]
-            if long_cands:
-                for sent_key in self._recent_sent:
-                    if len(sent_key) < 4:
-                        continue
-                    if any(cand.startswith(sent_key) or sent_key.startswith(cand) for cand in long_cands):
-                        return True
+            for table in tables:
+                if any(cand in table for cand in cands):
+                    return True
+                if long_cands:
+                    for sent_key in table:
+                        if len(sent_key) < 4:
+                            continue
+                        if any(cand.startswith(sent_key) or sent_key.startswith(cand) for cand in long_cands):
+                            return True
         return False
 
     def _prune(self, now: float) -> None:
-        for k in list(self._sent):
-            alive = [t for t in self._sent[k] if t > now]
-            if alive:
-                self._sent[k] = alive
-            else:
-                del self._sent[k]
-        for k in list(self._recent_sent):
-            if self._recent_sent[k] <= now:
-                del self._recent_sent[k]
+        def _prune_sent(table: dict) -> None:
+            for k in list(table):
+                alive = [t for t in table[k] if t > now]
+                if alive:
+                    table[k] = alive
+                else:
+                    del table[k]
 
-    def _consume_self_sent(self, text: str) -> bool:
+        def _prune_recent(table: dict) -> None:
+            for k in list(table):
+                if table[k] <= now:
+                    del table[k]
+
+        _prune_sent(self._sent)
+        for bucket_key in list(self._sent_by_key):
+            _prune_sent(self._sent_by_key[bucket_key])
+            if not self._sent_by_key[bucket_key]:
+                del self._sent_by_key[bucket_key]
+        _prune_recent(self._recent_sent)
+        for bucket_key in list(self._recent_sent_by_key):
+            _prune_recent(self._recent_sent_by_key[bucket_key])
+            if not self._recent_sent_by_key[bucket_key]:
+                del self._recent_sent_by_key[bucket_key]
+
+    def _consume_self_sent(self, text: str, key: Any = None) -> bool:
         self._prune(self._clock())
         # 气泡可能带 "我: " 前缀、兜底 "@昵称 " 前缀或微信原生 "\n引用 ... 的消息 : ..." 后缀
         base = split_wechat_quote(text)[0]
         _, body_full = split_sender(text)
         _, body_base = split_sender(base)
         stripped_at = _AT_PREFIX_RE.sub("", body_base)
+        # 先消耗本窗口的登记，再退回全局登记（key=None 登记）；其他窗口的登记绝不动
+        tables = [t for t in (self._sent_by_key.get(key) if key is not None else None, self._sent) if t]
         for cand in (_norm(text), _norm(body_full), _norm(base), _norm(body_base), _norm(stripped_at)):
-            if cand and cand in self._sent:
-                self._sent[cand].pop(0)
-                if not self._sent[cand]:
-                    del self._sent[cand]
-                return True
+            if not cand:
+                continue
+            for table in tables:
+                if cand in table:
+                    table[cand].pop(0)
+                    if not table[cand]:
+                        del table[cand]
+                    if not table and table is not self._sent:
+                        self._sent_by_key.pop(key, None)
+                    return True
         return False
 
-    def _collect_new_items(self, key: Any, new_items: Sequence[ChatItem]) -> list:
+    def _collect_new_items(self, key: Any, new_items: Sequence[ChatItem], recovered: bool = False) -> list:
         out = []
         for item in new_items:
-            mine = self._consume_self_sent(item.text)   # 无论如何都要消耗登记
+            mine = self._consume_self_sent(item.text, key)   # 无论如何都要消耗登记
             if not (item.is_own or mine):
                 guessed_sender, _ = split_sender(item.text)
                 if item.sender and guessed_sender != item.sender:
@@ -423,6 +527,10 @@ class WindowMessageTracker:
                     self._pending_images.setdefault((key, out_str), []).append(item.image_b64)
                 if item.avatar_hash:
                     self._pending_avatars.setdefault((key, out_str), []).append(item.avatar_hash)
+                if item.avatar_dhash:
+                    self._pending_dhashes.setdefault((key, out_str), []).append(item.avatar_dhash)
+                if recovered:
+                    self._pending_recovered[(key, out_str)] = self._pending_recovered.get((key, out_str), 0) + 1
         return out
 
     # ---- 轮询入口 ----
@@ -438,7 +546,8 @@ class WindowMessageTracker:
             else (ChatItem(i.text, bool(getattr(i, "is_own", False)),
                            str(getattr(i, "sender", "") or ""),
                            str(getattr(i, "image_b64", "") or ""),
-                           str(getattr(i, "avatar_hash", "") or ""))
+                           str(getattr(i, "avatar_hash", "") or ""),
+                           str(getattr(i, "avatar_dhash", "") or ""))
                   if hasattr(i, "text") else ChatItem(str(i)))
             for i in items
         ]
@@ -450,7 +559,7 @@ class WindowMessageTracker:
             self._prune(now)
             for item in cur:
                 if item.is_own and item.text:
-                    self._record_recent_self_sent_unlocked(item.text, now=now)
+                    self._record_recent_self_sent_unlocked(item.text, now=now, key=key)
             prev = self._prev.get(key)
             if prev is None:
                 self._prev[key] = texts[-self.max_history:]
@@ -465,53 +574,102 @@ class WindowMessageTracker:
                 if not _contains(prev, texts):
                     h = _align_head(prev, texts)
                     if h:
+                        self._reset_strikes.pop(key, None)
                         self._prev[key] = (texts[:-h] + prev)[-self.max_history:]
                     else:
                         recalled = _align_recalled_tail(prev, texts)
                         if recalled is not None:
+                            self._reset_strikes.pop(key, None)
                             head_i, new_j = recalled
                             self._prev[key] = (prev[:head_i] + texts)[-self.max_history:]
                             log.info("tracker recovered after gap: key=%s new=%d", key, len(cur) - new_j)
                             return self._collect_new_items(key, cur[new_j:])
+                        strikes = self._reset_strikes.get(key, 0)
+                        if len(texts) < min(self._RESET_SHRINK_MIN, len(prev)) and strikes < self._RESET_MAX_STRIKES:
+                            # 半渲染的虚拟列表只露出寥寥几行：保留旧基线，等下一轮完整渲染再对齐，
+                            # 否则重建基线会把紧随其后出现的新消息整个吞掉
+                            self._reset_strikes[key] = strikes + 1
+                            log.info("tracker transient shrink ignored: key=%s prev=%d cur=%d strike=%d/%d",
+                                     key, len(prev), len(texts), strikes + 1, self._RESET_MAX_STRIKES)
+                            return []
+                        self._reset_strikes.pop(key, None)
                         log.warning("tracker baseline reset (unaligned): key=%s prev=%d cur=%d", key, len(prev), len(texts))
+                        self.unaligned_count += 1
+                        # 重建基线的同时，把不在旧基线（最近 200 条）里的末尾至多 N 条当作「恢复消息」吐出，
+                        # 由 bridge 在事件上标 wx_recovered，避免真实新消息随基线重置被整个吞掉
+                        prev_set = set(prev[-200:])
+                        fresh = [it for it in cur if it.text not in prev_set]
                         self._prev[key] = texts[-self.max_history:]
+                        recovered = fresh[-self._RESET_RECOVER_MAX:]
+                        if recovered:
+                            log.info("tracker rebase recovered %d message(s): key=%s", len(recovered), key)
+                            return self._collect_new_items(key, recovered, recovered=True)
+                else:
+                    self._reset_strikes.pop(key, None)
                 return []
+            self._reset_strikes.pop(key, None)
             self._prev[key] = (prev + texts[k:])[-self.max_history:]
             return self._collect_new_items(key, cur[k:])
 
-    def pop_image(self, key: Any, raw_text: str) -> str:
-        """取出 update() 中对应新增消息附带的图片 base64://...（若有）。"""
+    def _pop_pending(self, table: dict, key: Any, raw_text: str) -> str:
         with self._lock:
-            q = self._pending_images.get((key, raw_text))
+            q = table.get((key, raw_text))
             if q:
                 val = q.pop(0)
                 if not q:
-                    self._pending_images.pop((key, raw_text), None)
+                    table.pop((key, raw_text), None)
                 return val
         return ""
 
+    def pop_image(self, key: Any, raw_text: str) -> str:
+        """取出 update() 中对应新增消息附带的图片 base64://...（若有）。"""
+        return self._pop_pending(self._pending_images, key, raw_text)
+
     def pop_avatar_hash(self, key: Any, raw_text: str) -> str:
         """取出 update() 中对应新增消息附带的发送者头像视觉哈希（若有）。"""
+        return self._pop_pending(self._pending_avatars, key, raw_text)
+
+    def pop_avatar_dhash(self, key: Any, raw_text: str) -> str:
+        """取出 update() 中对应新增消息附带的发送者头像 64 位 dHash（"d:<16hex>"，若有）。"""
+        return self._pop_pending(self._pending_dhashes, key, raw_text)
+
+    def pop_recovered(self, key: Any, raw_text: str) -> bool:
+        """该条新增消息是否来自「重建基线时的恢复」（每次调用消费一次标记）。"""
         with self._lock:
-            q = self._pending_avatars.get((key, raw_text))
-            if q:
-                val = q.pop(0)
-                if not q:
-                    self._pending_avatars.pop((key, raw_text), None)
-                return val
-        return ""
+            n = self._pending_recovered.get((key, raw_text), 0)
+            if n <= 0:
+                return False
+            if n == 1:
+                self._pending_recovered.pop((key, raw_text), None)
+            else:
+                self._pending_recovered[(key, raw_text)] = n - 1
+            return True
 
     def mark_seen_empty(self, key: Any) -> None:
         """确认会话窗口正常打开且当前无消息时建立空基线，避免首次私聊首条消息被当作基线吞掉。"""
         with self._lock:
             self._prev.setdefault(key, [])
 
-    def retain(self, live_keys) -> None:
-        """丢弃已关闭窗口的基线。"""
+    def retain(self, live_keys, retain_grace_s: Optional[float] = None) -> None:
+        """丢弃已关闭窗口的基线。
+
+        窗口持续缺席超过宽限期（默认 self.retain_grace_s=60s）才清理，单轮漏扫不丢基线；
+        宽限期为 0 时立即清理（兼容旧行为）。
+        """
+        grace = self.retain_grace_s if retain_grace_s is None else retain_grace_s
         live = set(live_keys)
+        now = self._clock()
         with self._lock:
+            for k in live:
+                self._missing_since.pop(k, None)
             for k in [k for k in self._prev if k not in live]:
-                del self._prev[k]
+                since = self._missing_since.setdefault(k, now)
+                if grace <= 0 or now - since >= grace:
+                    del self._prev[k]
+                    self._missing_since.pop(k, None)
+                    self._reset_strikes.pop(k, None)
+            for k in [k for k in self._missing_since if k not in self._prev]:
+                del self._missing_since[k]
 
 
 # --------------------------------------------------------------------------
@@ -1322,7 +1480,7 @@ class _VisualChatDriverBase:
         rx1 = max(list_x1, rx2 - av_w)
 
         pending_ocr: dict = {}
-        row_results: list = []   # (name, is_own, sender_or_ahash, is_ahash, img_b64)
+        row_results: list = []   # (name, is_own, sender_or_ahash, is_ahash, img_b64, ahash, dhash)
         has_missing_image = False
         from PIL import Image
 
@@ -1332,6 +1490,8 @@ class _VisualChatDriverBase:
             main_name = split_wechat_quote(name)[0].strip()
             av_top = y1 + 6
             av_bot = min(y1 + 46, list_bot_rel)
+            # 头像（y1+6 .. y1+46）必须完整落在列表可视区内，否则像素是被裁切的半截头像
+            avatar_full = (y1 + 6) >= list_top_rel and (y1 + 46) <= list_bot_rel
             if (
                 win_img is not None
                 and av_top >= list_top_rel
@@ -1352,7 +1512,7 @@ class _VisualChatDriverBase:
                 if right_fg > min_right and right_fg > left_fg * 2:
                     meta = (True, "", "")
                     self._item_meta_cache[(hwnd, name)] = meta
-                    row_results.append((name, True, "", False, "", ""))
+                    row_results.append((name, True, "", False, "", "", ""))
                     continue
                 if left_fg > min_left and left_fg > right_fg * 2:
                     if sender_override:
@@ -1366,7 +1526,28 @@ class _VisualChatDriverBase:
                         )
                         if main_name in IMAGE_BUBBLE_NAMES and not img_b64:
                             has_missing_image = True
-                        row_results.append((name, False, sender_override, False, img_b64, ""))
+                        row_results.append((name, False, sender_override, False, img_b64, "", ""))
+                        continue
+                    if not avatar_full:
+                        # 头像被列表可视区上/下沿裁掉半截：此时的像素不是真头像，算出的哈希只会
+                        # 造出幽灵昵称与误判 spoof。不重算哈希、不做 OCR。
+                        # 历史缓存仅可辅助显示昵称；认证哈希（ahash/dhash）绝不复用（fail-closed：
+                        # 否则管理员发过相同文本后，普通群友的同文本裁切行会继承管理员身份）。
+                        pm = self._item_meta_cache.get((hwnd, name))
+                        part_img = (
+                            crop_bubble_image_b64(
+                                win_img, win_w, list_top_rel, list_bot_rel, y1, y2,
+                                has_quote=bool(split_wechat_quote(name)[1]), bg_rgb=bg_rgb,
+                                list_x1=list_x1, list_x2=list_x2,
+                            )
+                            if main_name in IMAGE_BUBBLE_NAMES else ""
+                        )
+                        if main_name in IMAGE_BUBBLE_NAMES and not part_img:
+                            has_missing_image = True
+                        if pm is not None and not pm[0]:
+                            row_results.append((name, False, pm[1], False, part_img, "", ""))
+                        else:
+                            row_results.append((name, False, "", False, part_img, "", ""))
                         continue
                     small = left_crop.resize((8, 8), Image.Resampling.BILINEAR)
                     qbytes = bytes(b // 16 for b in small.tobytes())
@@ -1389,17 +1570,18 @@ class _VisualChatDriverBase:
                     )
                     if main_name in IMAGE_BUBBLE_NAMES and not img_b64:
                         has_missing_image = True
-                    row_results.append((name, False, known_nick or ahash, not bool(known_nick), img_b64, ahash))
+                    dhash = compute_avatar_dhash(left_crop)
+                    row_results.append((name, False, known_nick or ahash, not bool(known_nick), img_b64, ahash, dhash))
                     continue
 
             prev_meta = self._item_meta_cache.get((hwnd, name))
             if drop_unavatared and prev_meta is None and is_timestamp_or_system_row(name):
                 continue
             if prev_meta is not None:
-                prev_ahash = prev_meta[2] if len(prev_meta) >= 3 else ""
-                row_results.append((name, prev_meta[0], prev_meta[1], False, "", prev_ahash))
+                # 本次未能完整观测头像：缓存只用于显示昵称/own 标记，认证哈希一律置空（fail-closed）。
+                row_results.append((name, prev_meta[0], prev_meta[1], False, "", "", ""))
             else:
-                row_results.append((name, is_own_bubble(ir, list_rect), "", False, "", ""))
+                row_results.append((name, is_own_bubble(ir, list_rect), "", False, "", "", ""))
 
         if pending_ocr:
             ocr_map = ocr_fn(pending_ocr)
@@ -1409,19 +1591,19 @@ class _VisualChatDriverBase:
                     self._save_avatar_cache()
 
         items = []
-        for name, is_own, val, is_ahash, img_b64, ahash in row_results:
+        for name, is_own, val, is_ahash, img_b64, ahash, dhash in row_results:
             if is_ahash:
                 with self._avatar_lock:
                     sender = self._avatar_cache.get(val) or f"群友_{val[:4]}"
             else:
                 sender = val
             if is_own or sender:
-                self._item_meta_cache[(hwnd, name)] = (is_own, sender, ahash)
+                self._item_meta_cache[(hwnd, name)] = (is_own, sender, ahash, dhash)
             if img_b64:
                 self._last_win_image[hwnd] = img_b64
                 if sender:
                     self._last_sender_image[(hwnd, sender)] = img_b64
-            items.append(ChatItem(name, is_own, sender, img_b64, ahash))
+            items.append(ChatItem(name, is_own, sender, img_b64, ahash, dhash))
 
         if len(self._item_meta_cache) > 1000:
             for k in list(self._item_meta_cache)[:400]:
@@ -1833,9 +2015,11 @@ class OneBotWSBridge:
             raise ValueError("bot_names must not be empty")
         self.admin_ids = {user_id_for_name(str(n)) for n in config.get("admin_users", []) if str(n).strip()}
         self.admin_avatar_hashes = {
-            str(h).strip().lower() for h in config.get("admin_avatar_hashes", []) if str(h).strip()
+            str(h).strip().lower() for h in (config.get("admin_avatar_hashes") or []) if str(h).strip()
         }
         self.exempt_private_admin: bool = bool((config.get("limiter") or {}).get("exempt_private_admin", True))
+        # 默认安全：admin_avatar_hashes 为空时，群里「同昵称」绝不提权。只有显式开启该项才允许仅凭昵称认管理员。
+        self.allow_unverified_group_admin: bool = _strict_bool(config.get("allow_unverified_group_admin"), False)
         self.allowed_private_users = tuple(
             str(n).strip() for n in config.get("allowed_private_users", config.get("admin_users", [])) if str(n).strip()
         )
@@ -1890,6 +2074,22 @@ class OneBotWSBridge:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._out: Optional[asyncio.Queue] = None
         self._stop_async: Optional[asyncio.Event] = None
+        # 有界发件箱：断连期间产生的消息事件先缓存，重连后按序补发（发送成功才出队），超期丢弃。
+        self.outbox_ttl_s: float = 600.0
+        self._outbox: collections.deque = collections.deque(maxlen=300)   # (ts, eid, json_str)
+        self._outbox_lock = threading.Lock()
+        self._outbox_evt: Optional[asyncio.Event] = None
+        self._boot_id: str = secrets.token_hex(4)
+        self.outbox_dropped: int = 0
+        # 心跳可观测性：最近 30 次轮询耗时（毫秒）、驱动读错累计、连续轮询失败次数
+        self._poll_ms: collections.deque = collections.deque(maxlen=30)
+        self.read_errors: int = 0
+        self._poll_fail_streak: int = 0
+        self.driver_stall_s: float = 30.0      # 单轮轮询超过该时长视为驱动卡顿
+        self.driver_stall_fails: int = 3       # 连续这么多轮轮询失败视为驱动卡死
+        self._poll_read_ok: int = 0            # 当前这一轮轮询里读取成功 / 失败的窗口数
+        self._poll_read_fail: int = 0
+        self._perf: Callable[[], float] = time.perf_counter
 
     # ---- ids / 映射 ----
     def _next_mid(self) -> int:
@@ -1956,26 +2156,39 @@ class OneBotWSBridge:
                 return g_entry[0]
         return ""
 
-    def _verify_group_admin(self, uid: int, nick: str, avatar_hash: str) -> tuple[int, str]:
-        """校验群聊发信人是否为真管理员；若配置了 admin_avatar_hashes，则群内改名冒充者会被强制降级为 member。"""
+    def _verify_group_admin(self, uid: int, nick: str, avatar_hash: str,
+                            avatar_dhash: str = "") -> tuple[int, str]:
+        """校验群聊发信人是否为真管理员（昵称 + 头像哈希双因子）。
+
+        - 未配置 admin_avatar_hashes：默认一律降级为 member（同昵称不能提权），
+          仅当显式设置 allow_unverified_group_admin=true 才退回仅凭昵称认管理员。
+        - 已配置：头像哈希（旧 8 位精确 / 新 dHash 汉明容差）必须命中，否则视为改名冒充。
+        降级后的 uid 换成 spoof 派生值，避免与真管理员 uid 相撞。
+        """
         if uid not in self.admin_ids:
             return uid, "member"
-        if self.admin_avatar_hashes:
-            ah = (avatar_hash or "").strip().lower()
-            if ah not in self.admin_avatar_hashes:
-                log.warning(
-                    "group admin nickname spoof blocked: nick=%r uid=%s avatar_hash=%r",
-                    nick, uid, ah,
-                )
-                return user_id_for_name(f"spoof:{uid}:{ah or 'none'}"), "member"
-        return uid, "admin"
+        if not self.admin_avatar_hashes and self.allow_unverified_group_admin:
+            return uid, "admin"
+        ah = (avatar_hash or "").strip().lower()
+        dh = (avatar_dhash or "").strip().lower()
+        if avatar_hash_matches([ah, dh], self.admin_avatar_hashes):
+            return uid, "admin"
+        if ah or dh:
+            log.warning(
+                "group admin nickname spoof blocked: nick=%r uid=%s avatar_hash=%r avatar_dhash=%r%s",
+                nick, uid, ah, dh, "" if self.admin_avatar_hashes else " (admin_avatar_hashes not configured)",
+            )
+        else:
+            # 没观测到头像（被视口裁剪/读取失败）：不是冒充证据，只降权，不刷 spoof 告警
+            log.info("group admin demoted, no avatar observed: nick=%r uid=%s", nick, uid)
+        return user_id_for_name(f"spoof:{uid}:{ah or dh or 'none'}"), "member"
 
     def build_group_event(self, gid: int, sender: str, prompt: str, matched_name: str = "", *,
                           is_at: bool = True, raw_item_name: str = "", image_b64: str = "",
-                          avatar_hash: str = "") -> dict:
+                          avatar_hash: str = "", avatar_dhash: str = "", recovered: bool = False) -> dict:
         raw_uid = user_id_for_name(sender or "?")
         nick = sender or "群友"
-        uid, role = self._verify_group_admin(raw_uid, nick, avatar_hash)
+        uid, role = self._verify_group_admin(raw_uid, nick, avatar_hash, avatar_dhash)
         mid = self._next_mid()
         with self._lock:
             self._users[uid] = nick
@@ -1998,7 +2211,9 @@ class OneBotWSBridge:
         sender_obj = {"user_id": uid, "nickname": nick, "card": nick, "role": role}
         if avatar_hash:
             sender_obj["avatar_hash"] = avatar_hash
-        return {
+        if avatar_dhash:
+            sender_obj["avatar_dhash"] = avatar_dhash
+        ev = {
             "time": int(self._clock()), "self_id": self.self_id, "post_type": "message",
             "message_type": "group", "sub_type": "normal", "message_id": mid,
             "group_id": gid, "user_id": uid, "anonymous": None,
@@ -2007,9 +2222,12 @@ class OneBotWSBridge:
             "font": 0,
             "sender": sender_obj,
         }
+        if recovered:
+            ev["wx_recovered"] = True   # 来自重建基线时的恢复，下游可据此降权/不自动回复
+        return ev
 
     def build_private_event(self, uid: int, nick: str, prompt: str, *,
-                            raw_item_name: str = "", image_b64: str = "") -> dict:
+                            raw_item_name: str = "", image_b64: str = "", recovered: bool = False) -> dict:
         mid = self._next_mid()
         with self._lock:
             self._users[uid] = nick
@@ -2023,7 +2241,7 @@ class OneBotWSBridge:
         if image_b64:
             msg_segs.append({"type": "image", "data": {"file": image_b64, "url": image_b64}})
             raw_msg = f"{raw_msg} [CQ:image,file=base64]".strip()
-        return {
+        ev = {
             "time": int(self._clock()), "self_id": self.self_id, "post_type": "message",
             "message_type": "private", "sub_type": "friend", "message_id": mid,
             "user_id": uid,
@@ -2032,6 +2250,9 @@ class OneBotWSBridge:
             "font": 0,
             "sender": {"user_id": uid, "nickname": nick, "sex": "unknown", "age": 0},
         }
+        if recovered:
+            ev["wx_recovered"] = True
+        return ev
 
     def _ui_lock(self):
         """驱动与 SafeRPADispatcher 共用的进程级 UI 锁；测试替身没有 ui_lock 时退化为空上下文。"""
@@ -2040,6 +2261,8 @@ class OneBotWSBridge:
     def poll_once(self) -> list:
         # 单窗口 Linux 微信里扫描/读取都可能点击左侧会话切窗，必须与发送线程的「切窗 -> 校验标题 -> 发送」事务互斥。
         # 锁粒度是「一个窗口」：窗口之间释放锁，让排队的发送及时插入；WebSocket 收发绝不在锁内（事件由 _poll_loop 发出）。
+        t0 = self._perf()
+        self._poll_read_ok = self._poll_read_fail = 0
         lock = self._ui_lock()
         with lock:
             windows = self.driver.scan_windows()
@@ -2051,6 +2274,12 @@ class OneBotWSBridge:
         self._flush_pending_private_images(events, live)
         self.tracker.retain(live)
         self.last_window_count = len(windows)
+        self._poll_ms.append(max(0.0, (self._perf() - t0) * 1000.0))
+        # 有窗口却一个都读不出来：算一次「轮询失败」，连续多次判定驱动卡死
+        if windows and self._poll_read_ok == 0 and self._poll_read_fail > 0:
+            self._poll_fail_streak += 1
+        else:
+            self._poll_fail_streak = 0
         self._write_heartbeat(len(windows))
         return events
 
@@ -2059,8 +2288,11 @@ class OneBotWSBridge:
         try:
             items = self.driver.read_items(w.hwnd)
         except Exception as exc:
+            self.read_errors += 1
+            self._poll_read_fail += 1
             log.warning("read %r failed: %r", w.title, exc)
             return
+        self._poll_read_ok += 1
         is_priv = bool(getattr(w, "is_private", False))
         if not is_priv:
             is_priv_fn = getattr(self.driver, "is_private_title", None)
@@ -2075,21 +2307,26 @@ class OneBotWSBridge:
                     self.tracker.mark_seen_empty(w.hwnd)
                 return
             new_raws = self.tracker.update(w.hwnd, items)
-            batch = [(raw, self.tracker.pop_image(w.hwnd, raw)) for raw in new_raws]
+            batch = [(raw, self.tracker.pop_image(w.hwnd, raw), self.tracker.pop_recovered(w.hwnd, raw))
+                     for raw in new_raws]
+            # 私聊不使用头像哈希，但 tracker 仍会为新增行入队，必须消费释放，否则 _pending_avatars/_pending_dhashes 持续增长。
+            for raw in new_raws:
+                self.tracker.pop_avatar_hash(w.hwnd, raw)
+                self.tracker.pop_avatar_dhash(w.hwnd, raw)
             now = self._clock()
-            for raw, img_b64 in batch:
+            for raw, img_b64, _rec in batch:
                 if img_b64:
                     self._recent_user_image[(uid, nick)] = (img_b64, now)
                     self._recent_group_image[uid] = (img_b64, nick, now)
             # 若同一轮次里同时收到「图片气泡」与「提问文本」，图片已附着到提问文本上，跳过冗余的纯 Image 占位事件
             has_non_img_text = any(
                 split_wechat_quote(split_sender(r)[1])[0].strip() not in (IMAGE_BUBBLE_NAMES | STICKER_BUBBLE_NAMES | {""})
-                for r, _ in batch
+                for r, _, _rec in batch
             )
             if has_non_img_text:
                 # 文字到了：暂存的图片由文字轮次通过 _resolve_context_image 点开大图带上，不再单独发
                 self._pending_private_image.pop(uid, None)
-            for raw, img_b64 in batch:
+            for raw, img_b64, rec in batch:
                 _s, body = split_sender(raw)
                 main_b, quote_line, ref_sender, ref_body = split_wechat_quote(body)
                 if main_b.strip() in STICKER_BUBBLE_NAMES and not quote_line:
@@ -2098,17 +2335,19 @@ class OneBotWSBridge:
                     continue
                 if main_b.strip() in IMAGE_BUBBLE_NAMES and not quote_line and uid in self._pending_private_text:
                     # 文字先到、图后到：把图（尽量点开大图）并进刚才暂存的文字，一起发出
-                    _hw, p_nick, p_norm, p_body, _dl = self._pending_private_text.pop(uid)
+                    p_entry = self._pending_private_text.pop(uid)
+                    p_nick, p_norm, p_body = p_entry[1], p_entry[2], p_entry[3]
                     img = self._capture_private_highres(w.hwnd, uid, p_nick) or img_b64
                     log.info("private %s msg from %s (img=%s, merged text+image): %r",
                              uid, p_nick, bool(img), p_norm[:60])
                     events.append(self.build_private_event(
                         uid, p_nick, p_norm, raw_item_name=p_body, image_b64=img,
+                        recovered=rec or (len(p_entry) > 5 and bool(p_entry[5])),
                     ))
                     continue
                 if self.private_image_merge_s > 0 and main_b.strip() in IMAGE_BUBBLE_NAMES and not quote_line:
                     self._pending_private_image[uid] = (
-                        w.hwnd, nick, body, img_b64, now + self.private_image_merge_s,
+                        w.hwnd, nick, body, img_b64, now + self.private_image_merge_s, rec,
                     )
                     log.info("private %s image from %s held %.1fs to merge with follow-up text",
                              uid, nick, self.private_image_merge_s)
@@ -2123,30 +2362,31 @@ class OneBotWSBridge:
                     if prev is not None:
                         events.append(self._pending_text_event(uid, prev))
                     self._pending_private_text[uid] = (
-                        w.hwnd, nick, norm_body, body, now + self.private_text_wait_s,
+                        w.hwnd, nick, norm_body, body, now + self.private_text_wait_s, rec,
                     )
                     continue
                 if norm_body or attached_img:
                     log.info("private %s msg from %s (img=%s): %r", uid, nick, bool(attached_img), norm_body[:60])
                     events.append(self.build_private_event(
-                        uid, nick, norm_body, raw_item_name=body, image_b64=attached_img,
+                        uid, nick, norm_body, raw_item_name=body, image_b64=attached_img, recovered=rec,
                     ))
             return
 
         gid = self._register_group(w.hwnd, w.title)
         new_raws = self.tracker.update(w.hwnd, items)   # 没有 @ 的消息也必须走差分，基线才会前进
         batch = [
-            (raw, self.tracker.pop_image(w.hwnd, raw), self.tracker.pop_avatar_hash(w.hwnd, raw))
+            (raw, self.tracker.pop_image(w.hwnd, raw), self.tracker.pop_avatar_hash(w.hwnd, raw),
+             self.tracker.pop_avatar_dhash(w.hwnd, raw), self.tracker.pop_recovered(w.hwnd, raw))
             for raw in new_raws
         ]
         now = self._clock()
-        for raw, img_b64, _ahash in batch:
+        for raw, img_b64, _ahash, _dhash, _rec in batch:
             if img_b64:
                 s_nick, _ = split_sender(raw)
                 self._recent_user_image[(gid, s_nick)] = (img_b64, now)
                 self._recent_group_image[gid] = (img_b64, s_nick, now)
         bot_norms = {_norm(n) for n in self.bot_names if _norm(n)}
-        for raw, img_b64, ahash in batch:
+        for raw, img_b64, ahash, dhash, rec in batch:
             matched_name, prompt = extract_mention_with_name(raw, self.bot_names)
             sender, body = split_sender(raw)
             main_b, quote_line, ref_sender, ref_body = split_wechat_quote(body)
@@ -2154,7 +2394,7 @@ class OneBotWSBridge:
                 ref_norm = _norm(ref_sender)
                 is_bot_ref = (ref_norm in bot_norms) if ref_norm else False
                 # 若群友直接右键引用了机器人的消息（未手打 @哈基米），在开启 reply_on_quote_bot 时自动视同 @ 唤醒机器人
-                if is_bot_ref or self.tracker.is_recent_self_sent(ref_body):
+                if is_bot_ref or self.tracker.is_recent_self_sent(ref_body, key=w.hwnd):
                     matched_name = self.bot_names[0]
                     prompt = f"{main_b.strip()}\n[{quote_line}]".strip() if main_b.strip() else f"[{quote_line}]"
             if main_b.strip() in STICKER_BUBBLE_NAMES and matched_name is None:
@@ -2182,6 +2422,7 @@ class OneBotWSBridge:
                         and self._has_group_image_intent(own_text):
                     self._pending_group_text[(gid, sender_key)] = (
                         w.hwnd, sender, prompt, matched_name or "", body, ahash, now + self.group_image_merge_s,
+                        dhash, rec,
                     )
                     log.info("group %s at-msg from %s held %.1fs to merge with follow-up image: %r",
                              gid, sender, self.group_image_merge_s, prompt[:60])
@@ -2189,14 +2430,14 @@ class OneBotWSBridge:
                 log.info("group %s at-msg from %s (img=%s): %r", gid, sender, bool(attached_img), prompt[:60])
                 events.append(self.build_group_event(gid, sender, prompt, matched_name or "",
                                                      is_at=True, raw_item_name=body, image_b64=attached_img,
-                                                     avatar_hash=ahash))
+                                                     avatar_hash=ahash, avatar_dhash=dhash, recovered=rec))
             elif self.forward_all_group_messages:
                 if matched_name is not None:   # 空 @（只 @ 机器人没说话），交由群聊增强插件处理
                     attached_img = img_b64 or self._resolve_context_image(
                         gid, w.hwnd, sender, "", quote_line, ref_sender, ref_body, raw_body=body)
                     events.append(self.build_group_event(gid, sender, "", matched_name,
                                                          is_at=True, raw_item_name=body, image_b64=attached_img,
-                                                         avatar_hash=ahash))
+                                                         avatar_hash=ahash, avatar_dhash=dhash, recovered=rec))
                 elif body.strip():             # 普通群聊消息（无 @），供群聊上下文感知与主动插话看图使用
                     norm_body = f"{main_b.strip()}\n[{quote_line}]".strip() if quote_line else body.strip()
                     attached_img = img_b64 or self._resolve_context_image(
@@ -2204,7 +2445,7 @@ class OneBotWSBridge:
                         raw_body=body, allow_highres=False)
                     events.append(self.build_group_event(gid, sender, norm_body, "",
                                                          is_at=False, raw_item_name=body, image_b64=attached_img,
-                                                         avatar_hash=ahash))
+                                                         avatar_hash=ahash, avatar_dhash=dhash, recovered=rec))
 
     # ---- 群聊「@机器人 看看这张图」+ 随后补图 合并 ----
     @staticmethod
@@ -2236,14 +2477,18 @@ class OneBotWSBridge:
         return None
 
     def _pending_group_event(self, gid: int, entry: tuple) -> dict:
-        _hw, sender, prompt, matched, body, ahash, _dl = entry
+        _hw, sender, prompt, matched, body, ahash, _dl = entry[:7]
+        dhash = entry[7] if len(entry) > 7 else ""
+        rec = bool(entry[8]) if len(entry) > 8 else False
         log.info("group %s at-msg from %s (img=False, no follow-up image): %r", gid, sender, prompt[:60])
         return self.build_group_event(gid, sender, prompt, matched, is_at=True, raw_item_name=body,
-                                      image_b64="", avatar_hash=ahash)
+                                      image_b64="", avatar_hash=ahash, avatar_dhash=dhash, recovered=rec)
 
     def _merge_pending_group_image(self, gid: int, hwnd: int, entry: tuple, img_sender: str, thumb: str) -> dict:
         """调用方须持有 ui_lock（点开大图是 UI 操作）。"""
-        _hw, sender, prompt, matched, body, ahash, _dl = entry
+        _hw, sender, prompt, matched, body, ahash, _dl = entry[:7]
+        dhash = entry[7] if len(entry) > 7 else ""
+        rec = bool(entry[8]) if len(entry) > 8 else False
         img = ""
         hr_fn = getattr(self.driver, "capture_highres_image", None)
         if callable(hr_fn):
@@ -2260,7 +2505,7 @@ class OneBotWSBridge:
             self._recent_group_image[gid] = (img, sender, now)
         log.info("group %s at-msg from %s (img=%s, merged text+image): %r", gid, sender, bool(img), prompt[:60])
         return self.build_group_event(gid, sender, prompt, matched, is_at=True, raw_item_name=body,
-                                      image_b64=img, avatar_hash=ahash)
+                                      image_b64=img, avatar_hash=ahash, avatar_dhash=dhash, recovered=rec)
 
     def _capture_private_highres(self, hwnd: int, uid: int, nick: str) -> str:
         """点开私聊里最新一张图的大图；成功则记入最近图片缓存，失败返回 ''。"""
@@ -2277,9 +2522,10 @@ class OneBotWSBridge:
         return img
 
     def _pending_text_event(self, uid: int, entry: tuple) -> dict:
-        _hw, nick, norm_body, body, _dl = entry
+        _hw, nick, norm_body, body, _dl = entry[:5]
+        rec = bool(entry[5]) if len(entry) > 5 else False
         log.info("private %s msg from %s (img=False): %r", uid, nick, norm_body[:60])
-        return self.build_private_event(uid, nick, norm_body, raw_item_name=body, image_b64="")
+        return self.build_private_event(uid, nick, norm_body, raw_item_name=body, image_b64="", recovered=rec)
 
     def _flush_pending_private_images(self, events: list, live: set) -> None:
         """暂存超时的私聊文字原样发出；暂存超时仍没等到文字的私聊图片：点开大图（失败退回缩略图）后单独发出。"""
@@ -2296,7 +2542,9 @@ class OneBotWSBridge:
             events.append(self._pending_group_event(key[0], entry))
         if not self._pending_private_image:
             return
-        for uid, (hwnd, nick, body, thumb, deadline) in list(self._pending_private_image.items()):
+        for uid, entry in list(self._pending_private_image.items()):
+            hwnd, nick, body, thumb, deadline = entry[:5]
+            rec = bool(entry[5]) if len(entry) > 5 else False
             if hwnd not in live:
                 self._pending_private_image.pop(uid, None)
                 continue
@@ -2318,7 +2566,33 @@ class OneBotWSBridge:
                 continue
             log.info("private %s msg from %s (img=True, highres=%s): %r",
                      uid, nick, img is not thumb, body[:60])
-            events.append(self.build_private_event(uid, nick, body, raw_item_name=body, image_b64=img))
+            events.append(self.build_private_event(uid, nick, body, raw_item_name=body, image_b64=img,
+                                                   recovered=rec))
+
+    def _poll_ms_p95(self) -> float:
+        """最近 30 次轮询耗时（毫秒）的 p95（最近邻秩法）；还没有样本时为 0.0。"""
+        samples = sorted(self._poll_ms)
+        if not samples:
+            return 0.0
+        idx = max(0, min(len(samples) - 1, math.ceil(0.95 * len(samples)) - 1))
+        return round(samples[idx], 1)
+
+    def _atspi_errors(self) -> int:
+        """累计驱动读错次数：驱动内部吞掉的 AT-SPI 异常 + bridge 捕获到的整窗读取失败 + 整轮轮询失败。"""
+        try:
+            drv = int(getattr(self.driver, "atspi_errors", 0) or 0)
+        except (TypeError, ValueError):
+            drv = 0
+        return drv + self.read_errors
+
+    def _heartbeat_status(self, window_count: int) -> str:
+        """online / login_required（没有可读的微信聊天窗口）/ driver_stalled（连续轮询失败或单轮耗时过长）。"""
+        last_s = (self._poll_ms[-1] / 1000.0) if self._poll_ms else 0.0
+        if self._poll_fail_streak >= self.driver_stall_fails or last_s > self.driver_stall_s:
+            return "driver_stalled"
+        if window_count <= 0:
+            return "login_required"
+        return "online"
 
     def _write_heartbeat(self, window_count: int, *, force: bool = False) -> None:
         """原子写出存活心跳 JSON（tmp + os.replace），供看门狗识别 pyatspi/D-Bus 卡死。"""
@@ -2334,6 +2608,11 @@ class OneBotWSBridge:
             "windows": int(window_count),
             "logged_in": window_count > 0,
             "connected": self._connected.is_set(),
+            "poll_ms_p95": self._poll_ms_p95(),
+            "atspi_errors": self._atspi_errors(),
+            "unaligned_count": int(getattr(self.tracker, "unaligned_count", 0) or 0),
+            "outbox_len": len(self._outbox),
+            "status": self._heartbeat_status(window_count),
         }
         tmp = f"{self.heartbeat_file}.tmp"
         try:
@@ -2686,15 +2965,13 @@ class OneBotWSBridge:
         plan = self.sim.plan(incoming, clean_text, self.limiter.think_multiplier()) if clean_text else None
         image = plan.image if (plan and plan.ok and plan.render_to_image) else None
         try:
-            if job.image_path and os.path.isfile(job.image_path):
-                self._sleep(0.6)
-                self.tracker.record_recent_self_sent(os.path.basename(job.image_path))
-                img_status = self._note(self.driver.send_image(job.hwnd, job.title, job.image_path))
-                if not job.text or img_status != "sent":
-                    return img_status
-            if plan is None or not plan.ok:
+            has_file = bool(job.image_path and os.path.isfile(job.image_path))
+            text_ok = plan is not None and plan.ok
+            if not has_file and not text_ok:
                 return f"dropped:{plan.reason if plan else 'empty'}"
-            d = self.limiter.check(str(job.group_id), str(job.user_id), cost=max(1, len(plan.segments)))
+            # 无论纯图、纯文件、纯文本还是图文组合，发出任何内容之前都先过限流（日配额/群频率/熔断/夜间静默）
+            cost = (1 if has_file else 0) + (max(1, len(plan.segments)) if text_ok else 0)
+            d = self.limiter.check(str(job.group_id), str(job.user_id), cost=max(1, cost))
             if not d.allowed:
                 is_exempt_dm = (
                     self.exempt_private_admin
@@ -2705,13 +2982,21 @@ class OneBotWSBridge:
                 if not is_exempt_dm:
                     log.info("reply dropped by limiter: %s", d.reason)
                     return f"dropped:{d.reason}"
+            if has_file:
+                self._sleep(0.6)
+                self.tracker.record_recent_self_sent(os.path.basename(job.image_path), key=job.hwnd)
+                img_status = self._note(self.driver.send_image(job.hwnd, job.title, job.image_path))
+                if not job.text or img_status != "sent":
+                    return img_status
+            if not text_ok:
+                return f"dropped:{plan.reason if plan else 'empty'}"
             if image is not None:
                 self._sleep(plan.delay_s)
-                self.tracker.record_recent_self_sent(clean_text)
+                self.tracker.record_recent_self_sent(clean_text, key=job.hwnd)
                 return self._note(self.driver.send_image(job.hwnd, job.title, image))
             for idx, seg in enumerate(plan.segments):
                 self._sleep(seg.delay_s)
-                self.tracker.register_self_sent(seg.text)   # 先登记再发，轮询看到就跳过
+                self.tracker.register_self_sent(seg.text, key=job.hwnd)   # 先登记再发，轮询看到就跳过
                 qt = job.quote_target if idx == 0 else ""
                 qs = "" if job.is_private else (job.quote_sender if idx == 0 else "")
                 status = self._note(self.driver.send_text(job.hwnd, job.title, seg.text,
@@ -2754,9 +3039,14 @@ class OneBotWSBridge:
                 try:
                     for ev in self.poll_once():
                         if not self.emit_event(ev):
-                            log.warning("not connected, event dropped")
+                            log.warning("not connected, event buffered in outbox (len=%d)", len(self._outbox))
                 except Exception:
                     log.exception("poll failed")
+                    # scan_windows 等整轮失败：计入读错并连续计数，让心跳能报出 driver_stalled
+                    self.read_errors += 1
+                    self._poll_fail_streak += 1
+                    with contextlib.suppress(Exception):
+                        self._write_heartbeat(self.last_window_count)
                 self._stopped.wait(self.poll_interval_s)
 
     # ---- WebSocket ----
@@ -2765,12 +3055,27 @@ class OneBotWSBridge:
         return json.dumps(obj, ensure_ascii=False)
 
     def emit_event(self, event: dict) -> bool:
-        """线程安全：把事件交给当前连接发送；未连接时丢弃（过期消息重连后再回复没有意义）。"""
-        loop, out = self._loop, self._out
-        if not self._connected.is_set() or loop is None or out is None:
-            return False
-        loop.call_soon_threadsafe(out.put_nowait, self._dumps(event))
-        return True
+        """线程安全：把事件放进有界发件箱，由当前（或重连后的）连接按序发送。
+
+        断连期间事件不再丢弃：缓存在 deque(maxlen=300) 里，重连后补发，超过 outbox_ttl_s 的过期事件丢弃。
+        消息事件带 wx_eid（boot_id:message_id），下游可据此去重。返回值仅表示此刻是否已连接。
+        """
+        if event.get("post_type") == "message":
+            eid = str(event.get("wx_eid") or f"{self._boot_id}:{event.get('message_id') or self._next_mid()}")
+            event["wx_eid"] = eid
+        else:
+            eid = str(event.get("wx_eid") or "")
+        item = (self._clock(), eid, self._dumps(event))
+        with self._outbox_lock:
+            if len(self._outbox) >= (self._outbox.maxlen or 0):
+                self.outbox_dropped += 1   # 满了：deque 会挤掉最老的一条
+                log.warning("outbox full, oldest event dropped (total dropped=%d)", self.outbox_dropped)
+            self._outbox.append(item)
+        loop, evt = self._loop, self._outbox_evt
+        if loop is not None and evt is not None:
+            with contextlib.suppress(RuntimeError):   # 事件循环已关闭：留在发件箱里等下次连接
+                loop.call_soon_threadsafe(evt.set)
+        return self._connected.is_set()
 
     def _meta(self, **kw) -> dict:
         return {"time": int(self._clock()), "self_id": self.self_id, "post_type": "meta_event", **kw}
@@ -2778,6 +3083,30 @@ class OneBotWSBridge:
     async def _pump(self, ws, out: asyncio.Queue) -> None:
         while True:
             await ws.send(await out.get())
+
+    async def _pump_outbox(self, ws) -> None:
+        """按序发送发件箱：只有 ws.send 成功才出队，抛异常则保留队首，等重连后重发。"""
+        evt = self._outbox_evt
+        while True:
+            evt.clear()
+            while True:
+                with self._outbox_lock:
+                    if not self._outbox:
+                        break
+                    head = self._outbox[0]
+                    if self._clock() - head[0] > self.outbox_ttl_s:
+                        self._outbox.popleft()
+                        self.outbox_dropped += 1
+                        log.warning("outbox event %s expired, dropped (total dropped=%d)",
+                                    head[1], self.outbox_dropped)
+                        continue
+                await ws.send(head[2])
+                with self._outbox_lock:
+                    # 发送期间队首可能因发件箱满被挤掉：只在队首仍是刚发的那条时才出队
+                    if self._outbox and self._outbox[0] is head:
+                        self._outbox.popleft()
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(evt.wait(), timeout=1.0)   # 定时兜底：即便漏了一次唤醒也最多晚 1 秒
 
     async def _heartbeat(self, out: asyncio.Queue) -> None:
         while True:
@@ -2798,9 +3127,12 @@ class OneBotWSBridge:
     async def _session(self, ws) -> None:
         out: asyncio.Queue = asyncio.Queue()
         self._out = out
+        # 每个连接用全新的 Event（它绑定创建它的事件循环）；唤醒丢失由 _pump_outbox 的定时兜底覆盖
+        self._outbox_evt = asyncio.Event()
         await ws.send(self._dumps(self._meta(meta_event_type="lifecycle", sub_type="connect")))
         self._connected.set()
-        tasks = [asyncio.create_task(self._pump(ws, out)), asyncio.create_task(self._heartbeat(out)),
+        tasks = [asyncio.create_task(self._pump(ws, out)), asyncio.create_task(self._pump_outbox(ws)),
+                 asyncio.create_task(self._heartbeat(out)),
                  asyncio.create_task(self._receive(ws, out)), asyncio.create_task(self._stop_async.wait())]
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -2817,6 +3149,7 @@ class OneBotWSBridge:
         connect, hdr_kw = _import_ws_connect()
         self._loop = asyncio.get_running_loop()
         self._stop_async = asyncio.Event()
+        self._outbox_evt = asyncio.Event()
         if self._stopped.is_set():
             self._stop_async.set()
         headers = {"X-Self-ID": str(self.self_id), "X-Client-Role": "Universal"}

@@ -45,6 +45,12 @@ except ImportError:  # 精简环境没装 aiohttp：网关照常运行，只是�
 
 log = logging.getLogger("dashboard_server")
 
+try:
+    from group_intelligence import sanitize_profile_text as _sanitize_profile_text
+except Exception:  # pragma: no cover - 精简环境缺少 group_intelligence：退化为最小转义，绝不原样回显
+    def _sanitize_profile_text(text: str) -> str:  # type: ignore[misc]
+        return str(text or "").replace("<", "＜").replace(">", "＞")
+
 UI_DIR = Path(__file__).resolve().parent / "dashboard_ui"
 COOKIE_NAME = "wx_dash_session"
 CSRF_HEADER = "X-CSRF-Token"
@@ -196,6 +202,37 @@ def _safe_scalar_map(raw: Any) -> dict[str, Any]:
         elif isinstance(v, (list, tuple)) and all(isinstance(x, (bool, int, float, str)) for x in v):
             out[key] = list(v)
     return out
+
+
+_TELEMETRY_SECRET_KEY_RE = re.compile(r"(?i)(password|passwd|secret|token|api[_-]?key|credential|private[_-]?key)")
+
+
+def _sanitize_tree(value: Any, depth: int = 0) -> Any:
+    """遥测数据的递归脱敏：丢弃敏感键、字符串过 ``redact_secrets``、限制深度 / 列表长度 / 字符串长度。"""
+    if isinstance(value, bool) or value is None or isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        return redact_secrets(value)[:500]
+    if depth >= 5:
+        return None
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in list(value.items())[:100]:
+            key = str(k)
+            if _TELEMETRY_SECRET_KEY_RE.search(key):
+                continue
+            out[key] = _sanitize_tree(v, depth + 1)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_tree(x, depth + 1) for x in list(value)[:100]]
+    return None
+
+
+GROUP_ID_RE = re.compile(r"[1-9][0-9]{0,19}")
+GROUP_PROFILE_MAX_INPUT_CHARS = 16384
+GROUP_PROFILE_DEFAULT_MAX_BYTES = 1500
 
 
 class DashboardServer:
@@ -474,6 +511,10 @@ class DashboardServer:
         r.add_get("/api/settings", self.h_settings)
         r.add_post("/api/settings/active-reply", self.h_active_reply)
         r.add_post("/api/settings/config", self.h_settings_config)
+        r.add_get("/api/group-profiles", self.h_group_profiles_list)
+        r.add_get("/api/group-profiles/{group_id}", self.h_group_profile_get)
+        r.add_put("/api/group-profiles/{group_id}", self.h_group_profile_put)
+        r.add_delete("/api/group-profiles/{group_id}", self.h_group_profile_delete)
         r.add_get("/api/logs", self.h_logs)
         return app
 
@@ -857,9 +898,30 @@ class DashboardServer:
         data["cron"]["interval_s"] = gw.cron_tick_interval_s
         data["active_reply"] = gw.active_reply_settings()
         data["observed_avatar_hashes"] = {
-            str(nick): str(h)[:8] for nick, h in list(gw._observed_avatar_hashes.items())
+            str(nick): self._short_hash(h) for nick, h in list(gw._observed_avatar_hashes.items())
         }
+        telemetry = await self._telemetry()
+        if telemetry is not None:
+            data["telemetry"] = telemetry
         return self._json(data)
+
+    @staticmethod
+    def _short_hash(h: Any) -> str:
+        """旧 8 位 hex 截断为 8 位；dHash（``d:<16hex>``）完整保留 18 个字符。"""
+        text = str(h)
+        return text[:18] if text.lower().startswith("d:") else text[:8]
+
+    async def _telemetry(self) -> Optional[dict[str, Any]]:
+        fn = getattr(self.gw, "get_telemetry_snapshot", None)
+        if not callable(fn):
+            return None
+        try:
+            snap = await asyncio.to_thread(fn)
+        except Exception as exc:
+            log.warning("Dashboard telemetry failed: %r", exc)
+            return {"error": type(exc).__name__}
+        clean = _sanitize_tree(snap if isinstance(snap, dict) else {})
+        return clean if isinstance(clean, dict) else {}
 
     async def h_qr(self, request: Any) -> Any:
         assert web is not None
@@ -1348,6 +1410,7 @@ class DashboardServer:
             "settings": self.gw.get_editable_settings(),
             "config_writable": bool(getattr(self.gw, "config_file", None)),
             "bridge_connected": self.gw._ws is not None,
+            "config_revision": int(getattr(self.gw, "config_revision", 0)),
         })
 
     async def h_active_reply(self, request: Any) -> Any:
@@ -1411,7 +1474,150 @@ class DashboardServer:
             "bridge_synced": bridge_synced,
             "bridge_status": bridge_status,
             "bridge_error": bridge_error,
+            "config_revision": int(getattr(self.gw, "config_revision", 0)),
         })
+
+    # ------------------------------------------------------------------
+    # 群聊只读画像（<profiles_dir>/<gid>.md，仅注入 prompt，不进入长期记忆）
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _valid_group_id(request: Any) -> int:
+        raw = str(request.match_info.get("group_id") or "")
+        if not GROUP_ID_RE.fullmatch(raw):
+            raise ApiError(400, "group_id 必须是正整数")
+        return int(raw)
+
+    def _profile_store(self) -> Any:
+        store = getattr(self.gw, "group_profiles", None)
+        if store is None:
+            raise ApiError(503, "群画像存储不可用")
+        return store
+
+    @staticmethod
+    def _profile_max_bytes(store: Any = None) -> int:
+        try:
+            return int(getattr(store, "MAX_PROFILE_BYTES", GROUP_PROFILE_DEFAULT_MAX_BYTES))
+        except (TypeError, ValueError):
+            return GROUP_PROFILE_DEFAULT_MAX_BYTES
+
+    async def h_group_profiles_list(self, request: Any) -> Any:
+        gw = self.gw
+        store = getattr(gw, "group_profiles", None)
+
+        def _collect() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+            profiles: list[dict[str, Any]] = []
+            if store is not None:
+                with contextlib.suppress(Exception):
+                    profiles = list(store.list_profiles())
+            archived: list[dict[str, Any]] = []
+            if gw.archive is not None:
+                with contextlib.suppress(Exception):
+                    archived = list(gw.archive.list_groups())
+            return profiles, archived
+
+        profiles, archived = await asyncio.to_thread(_collect)
+        info: dict[int, dict[str, Any]] = {}
+        for p in profiles:
+            with contextlib.suppress(KeyError, TypeError, ValueError):
+                gid = int(p["group_id"])
+                info[gid] = {"bytes": int(p.get("bytes") or 0), "mtime": p.get("mtime")}
+        ids: set[int] = set(info)
+        for gid in list(gw._group_names):
+            with contextlib.suppress(TypeError, ValueError):
+                ids.add(int(gid))
+        archived_names: dict[int, str] = {}
+        for g in archived:
+            with contextlib.suppress(KeyError, TypeError, ValueError):
+                gid = int(g["group_id"])
+                ids.add(gid)
+                archived_names[gid] = str(g.get("group_name") or "")
+        items = []
+        for gid in sorted(ids):
+            prof = info.get(gid)
+            items.append({
+                "group_id": gid,
+                "group_id_str": str(gid),     # 超过 2^53-1 的群号在 JS Number 里会丢精度：前端一律用字符串
+                "group_name": gw._display_group_name(gid, archived_names.get(gid, "")),
+                "exists": prof is not None,
+                "bytes": int(prof["bytes"]) if prof else 0,
+                "mtime": prof["mtime"] if prof else None,
+            })
+        return self._json({
+            "ok": True,
+            "enabled": bool(getattr(gw, "group_profile_enabled", True)),
+            "available": store is not None,
+            "max_bytes": self._profile_max_bytes(store),
+            "items": items,
+        })
+
+    async def h_group_profile_get(self, request: Any) -> Any:
+        gid = self._valid_group_id(request)
+        store = self._profile_store()
+
+        def _read() -> tuple[str, bool]:
+            raw = store.load_raw(gid)
+            is_file = False
+            with contextlib.suppress(Exception):
+                is_file = bool(store._path(gid).is_file())
+            return raw, is_file
+
+        raw, is_file = await asyncio.to_thread(_read)
+        # 手工编辑磁盘文件可能混入敏感信息 / 非法标签：回显前同样经 sanitize_profile_text 清洗
+        content = _sanitize_profile_text(raw) if raw else ""
+        return self._json({
+            "ok": True,
+            "group_id": gid,
+            "group_id_str": str(gid),
+            "group_name": self.gw._display_group_name(gid),
+            "exists": bool(raw or is_file),
+            "content": content,
+            "bytes": len(content.encode("utf-8")),
+            "max_bytes": self._profile_max_bytes(store),
+        })
+
+    async def h_group_profile_put(self, request: Any) -> Any:
+        gid = self._valid_group_id(request)
+        store = self._profile_store()
+        content = (await self._body(request)).get("content")
+        if not isinstance(content, str):
+            raise ApiError(400, "content 必须是字符串")
+        if len(content) > GROUP_PROFILE_MAX_INPUT_CHARS:
+            raise ApiError(400, f"content 最长 {GROUP_PROFILE_MAX_INPUT_CHARS} 字符")
+
+        def _save() -> tuple[dict[str, Any], str]:
+            info = store.save(gid, content)
+            return info, store.load_raw(gid)
+
+        try:
+            info, saved = await asyncio.to_thread(_save)
+        except ValueError:
+            raise ApiError(400, "group_id 无效") from None
+        except OSError as exc:
+            raise ApiError(500, f"写入失败：{type(exc).__name__}") from None
+        log.info("Dashboard: saved group profile %s (%s bytes)", gid, info.get("bytes"))
+        return self._json({
+            "ok": True,
+            "group_id": gid,
+            "group_id_str": str(gid),
+            "content": saved,
+            "bytes": int(info["bytes"]),
+            "truncated": bool(info["truncated"]),
+            "redacted": info["redacted"],
+            "max_bytes": self._profile_max_bytes(store),
+        })
+
+    async def h_group_profile_delete(self, request: Any) -> Any:
+        gid = self._valid_group_id(request)
+        store = self._profile_store()
+        try:
+            deleted = await asyncio.to_thread(store.delete, gid)
+        except ValueError:
+            raise ApiError(400, "group_id 无效") from None
+        except OSError as exc:
+            raise ApiError(500, f"删除失败：{type(exc).__name__}") from None
+        log.info("Dashboard: deleted group profile %s (deleted=%s)", gid, bool(deleted))
+        return self._json({"ok": True, "group_id": gid, "deleted": bool(deleted)})
 
     # ------------------------------------------------------------------
     # 日志

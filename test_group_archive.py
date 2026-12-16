@@ -9,10 +9,13 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
+import hermes_backend
 from group_archive import GroupMessageArchive, split_query_terms
 from hermes_onebot_gateway import (
     _CURRENT_TURN_ADMIN,
@@ -232,6 +235,50 @@ class ArchiveCoreTest(unittest.TestCase):
         self.assertEqual(self.arc.record_many(rows), {"inserted": 2, "duplicates": 1, "skipped": 1})
         self.assertEqual(self.arc.record_many(rows), {"inserted": 0, "duplicates": 3, "skipped": 1})
         self.assertEqual(self.arc.search(query="新的")["total"], 1)
+
+    def test_short_cjk_terms_and_mixed_terms_in_trigram_mode(self) -> None:
+        self._rec("今天点了一杯奶茶 赢麻了", ts=T0 + 10)
+        self._rec("外卖到了快去拿 封神", ts=T0 + 11)
+        self._rec("想喝蓝莓芝士奶盖", ts=T0 + 12)
+        self.assertEqual(self._texts(self.arc.search(group_id=GID_A, query="奶")),
+                         ["想喝蓝莓芝士奶盖", "今天点了一杯奶茶 赢麻了"])
+        self.assertEqual(self._texts(self.arc.search(group_id=GID_A, query="奶茶")),
+                         ["今天点了一杯奶茶 赢麻了"])
+        self.assertEqual(self._texts(self.arc.search(group_id=GID_A, query="奶茶 赢")),
+                         ["今天点了一杯奶茶 赢麻了"])
+        self.assertEqual(self._texts(self.arc.search(group_id=GID_A, query="封")),
+                         ["外卖到了快去拿 封神"])
+        # 长词 (>=3) 走 trigram + 短词 (<3) 走 LIKE 混合组合
+        self.assertEqual(self._texts(self.arc.search(group_id=GID_A, query="蓝莓芝士 奶")),
+                         ["想喝蓝莓芝士奶盖"])
+        self.assertEqual(self.arc.search(group_id=GID_A, query="奶茶 封")["total"], 0)
+
+    def test_backup_to_produces_consistent_wal_snapshot(self) -> None:
+        self._seed()
+        self._rec("刚刚写入还在WAL里的奶茶消息", ts=T0 + 50)
+        dest = Path(self.tmp.name) / "backups" / "archive_snap.db"
+        out = self.arc.backup_to(dest)
+        self.assertEqual(out, dest)
+        self.assertTrue(dest.is_file())
+        # 原子覆盖已存在的目标文件
+        self._rec("第二波写入", ts=T0 + 51)
+        self.arc.backup_to(dest)
+        # 副本独立打开可读且完整
+        snap = GroupMessageArchive(dest, use_fts=self.use_fts)
+        try:
+            self.assertEqual(snap.stats()["total_messages"], self.arc.stats()["total_messages"])
+            self.assertEqual(snap.search(group_id=GID_A, query="奶茶")["total"], 1)
+            self.assertEqual(snap.search(group_id=GID_A, query="第二波")["total"], 1)
+        finally:
+            snap.close()
+        # 禁止覆盖正在使用的源数据库及其 WAL/SHM 文件
+        for bad_dest in (self.db, Path(str(self.db) + "-wal"), Path(str(self.db) + "-shm")):
+            with self.assertRaises(ValueError):
+                self.arc.backup_to(bad_dest)
+        # 关闭后备份应抛 RuntimeError
+        self.arc.close()
+        with self.assertRaises(RuntimeError):
+            self.arc.backup_to(dest)
 
 
 class ArchiveLikeFallbackTest(ArchiveCoreTest):
@@ -737,6 +784,216 @@ class ImportAstrbotHistoryTest(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             self.assertEqual(importer.main(["--src", str(self.root / "missing.db"), "--dst", str(self.dst)]), 2)
             self.assertEqual(importer.main(["--src", str(self.src), "--dst", str(self.dst), "--group-map", "bad"]), 2)
+
+
+# --------------------------------------------------------------------------
+# HermesAgentBackend 安全隔离、生图提取与 MCP 非阻塞发现
+# --------------------------------------------------------------------------
+
+class BackendSecurityAndCapabilitiesTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.cfg_mgr = HermesConfigManager(hermes_home=self.root / ".hermes")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _make_req(self, *, is_admin: bool, skip_memory: Any = None, extra_toolsets: list[str] | None = None,
+                  disabled_toolsets: list[str] | None = None) -> TurnRequest:
+        return TurnRequest(
+            session_id="s1",
+            chat_type="group",
+            chat_id=str(GID_A),
+            chat_name="demo",
+            user_id="1",
+            user_name="u1",
+            is_admin=is_admin,
+            is_active_reply=False,
+            user_message="hi",
+            conversation_history=[],
+            enabled_toolsets=["web"],
+            disabled_toolsets=list(disabled_toolsets or []),
+            ephemeral_system_prompt="",
+            skip_background_review=not is_admin,
+            skip_memory=skip_memory,
+            extra_toolsets=list(extra_toolsets or []),
+        )
+
+    def _run_with_fake_agent(self, req: TurnRequest, tool_msgs: list[dict[str, Any]] | None = None) -> tuple[dict[str, Any], TurnResult]:
+        captured: dict[str, Any] = {}
+
+        class _FakeAgent:
+            provider = "vertex"
+            model = "google/gemini-4-neon"
+
+            def __init__(self, **kw: Any) -> None:
+                captured.update(kw)
+
+            def run_conversation(self, **_kw: Any) -> dict[str, Any]:
+                msgs = [{"role": "user", "content": "hi"}]
+                if tool_msgs:
+                    msgs.extend(tool_msgs)
+                msgs.append({"role": "assistant", "content": "ok"})
+                return {"final_response": "ok", "messages": msgs}
+
+        backend = HermesAgentBackend(self.cfg_mgr, enable_mcp_discovery=False)
+        backend._bootstrapped = True
+        backend._resolve_primary_runtime = lambda p, m, r: {"model": m, "runtime": {"provider": p}, "label": m}  # type: ignore[method-assign]
+        backend._load_fallback_chain = lambda: None  # type: ignore[method-assign]
+        backend._load_reasoning_config = lambda _m: None  # type: ignore[method-assign]
+        backend._create_agent = lambda kw: _FakeAgent(**kw)  # type: ignore[method-assign]
+        res = backend.run_turn(req)
+        return captured, res
+
+    def test_skip_memory_and_extra_toolsets_isolation(self) -> None:
+        # 普通群友：默认 skip_memory=True，强制忽略 extra_toolsets 防止提权
+        kw_member, _ = self._run_with_fake_agent(
+            self._make_req(is_admin=False, extra_toolsets=["terminal", "mcp_custom"]),
+        )
+        self.assertTrue(kw_member["skip_memory"])
+        self.assertEqual(kw_member["enabled_toolsets"], ["web"])
+
+        # 普通群友显式覆写 skip_memory=False（例如配置明确开启）时尊重显式布尔值
+        kw_member_override, _ = self._run_with_fake_agent(
+            self._make_req(is_admin=False, skip_memory=False, extra_toolsets=["terminal"]),
+        )
+        self.assertFalse(kw_member_override["skip_memory"])
+        self.assertEqual(kw_member_override["enabled_toolsets"], ["web"])
+
+        # 管理员：默认 skip_memory=False，可合并 extra_toolsets（去重且不突破 disabled_toolsets）
+        kw_admin, _ = self._run_with_fake_agent(
+            self._make_req(is_admin=True, extra_toolsets=["web", "image_gen", "blocked_ts", "image_gen"],
+                           disabled_toolsets=["blocked_ts"]),
+        )
+        self.assertFalse(kw_admin["skip_memory"])
+        self.assertEqual(kw_admin["enabled_toolsets"], ["web", "image_gen"])
+
+        # 管理员也可以显式 skip_memory=True（例如群内不读写私聊记忆）
+        kw_admin_skip, _ = self._run_with_fake_agent(
+            self._make_req(is_admin=True, skip_memory=True),
+        )
+        self.assertTrue(kw_admin_skip["skip_memory"])
+
+    def test_extract_generated_images_filters_and_caps(self) -> None:
+        magic_by_ext = {
+            ".png": b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+            ".jpg": b"\xff\xd8\xff\xe0\x00\x10JFIF",
+            ".webp": b"RIFF\x10\x00\x00\x00WEBP",
+            ".gif": b"GIF89a\x01\x00\x01\x00",
+        }
+        imgs = []
+        for idx, ext in enumerate((".png", ".jpg", ".webp", ".gif")):
+            p = self.root / f"gen_{idx}{ext}"
+            p.write_bytes(magic_by_ext[ext])
+            imgs.append(p.resolve())
+        fake_png = (self.root / "fake.png").resolve()
+        fake_png.write_bytes(b"not-a-real-png")
+        txt_file = (self.root / "notes.txt").resolve()
+        txt_file.write_text("not an image", encoding="utf-8")
+        missing = (self.root / "does_not_exist.png").resolve()
+
+        msgs = [
+            # 非 tool 消息与非生图工具（如群聊归档检索、terminal）绝不能提取图片路径
+            {"role": "user", "content": f"MEDIA:{imgs[3]}"},
+            {"role": "assistant", "content": str(imgs[3]), "tool_calls": [
+                {"id": "call_img_1", "function": {"name": "image_gen"}},
+                {"id": "call_search", "function": {"name": "wechat_search_group_history"}},
+            ]},
+            {"role": "tool", "tool_call_id": "call_search", "name": "wechat_search_group_history",
+             "content": json.dumps({"results": [f"某群友发了 {imgs[3]}"]})},
+            {"role": "tool", "name": "terminal", "content": str(imgs[3])},
+            {"role": "tool", "content": str(imgs[3])},  # 无工具名且无匹配 tool_call_id -> 拒绝
+            # 授权生图工具（通过 tool_call_id 匹配）+ 合法魔数 / 假魔数 / 非法路径混合
+            {"role": "tool", "tool_call_id": "call_img_1", "content": json.dumps({
+                "ok": True,
+                "image_path": str(imgs[0]),
+                "dup": str(imgs[0]),
+                "fake_img": str(fake_png),
+                "not_img": str(txt_file),
+                "missing": str(missing),
+                "url": "https://example.com/a.png",
+                "rel": "relative/path.png",
+            })},
+            {"role": "tool", "name": "image_gen",
+             "content": f"Generated!\nMEDIA:{imgs[1]}\nAlso saved to {imgs[2]} and {imgs[3]}"},
+        ]
+        extracted = hermes_backend._extract_generated_images(msgs)
+        self.assertEqual(extracted, [str(imgs[0]), str(imgs[1]), str(imgs[2])])  # 上限 3 张且去重
+
+        # min_mtime 过滤：旧文件不被当作本轮新产物
+        old_extracted = hermes_backend._extract_generated_images(msgs, min_mtime=time.time() + 60.0)
+        self.assertEqual(old_extracted, [])
+
+        # 端到端通过 run_turn 返回到 TurnResult.generated_images（仅授权生图工具）
+        _, res = self._run_with_fake_agent(
+            self._make_req(is_admin=True),
+            tool_msgs=[
+                {"role": "tool", "name": "wechat_search_group_history", "content": str(imgs[1])},
+                {"role": "tool", "name": "image_gen", "content": json.dumps({"saved_path": str(imgs[0])})},
+            ],
+        )
+        self.assertEqual(res.generated_images, [str(imgs[0])])
+
+    def test_mcp_discovery_nonblocking_states_and_capabilities(self) -> None:
+        # 1. 无 mcp_servers 配置 -> no_servers
+        b0 = HermesAgentBackend(self.cfg_mgr)
+        st0 = b0._ensure_mcp_discovered()
+        self.assertEqual(st0["state"], "no_servers")
+        self.assertEqual(b0.inspect_runtime_capabilities()["mcp_status"]["state"], "no_servers")
+
+        # 2. 禁用发现 -> disabled
+        b1 = HermesAgentBackend(self.cfg_mgr, enable_mcp_discovery=False)
+        self.assertEqual(b1._ensure_mcp_discovered()["state"], "disabled")
+
+        # 3. 有 mcp_servers 配置 -> 后台线程发现并更新为 ready
+        self.cfg_mgr.save({"mcp_servers": {"demo": {"command": "echo"}}})
+        done = threading.Event()
+        called = {"n": 0}
+
+        def _fake_discover() -> None:
+            called["n"] += 1
+            done.set()
+
+        fake_tools = types.ModuleType("tools")
+        fake_tools.__path__ = []  # type: ignore[attr-defined]
+        fake_mcp = types.ModuleType("tools.mcp_tool")
+        fake_mcp.discover_mcp_tools = _fake_discover  # type: ignore[attr-defined]
+        b2 = HermesAgentBackend(self.cfg_mgr)
+        with mock.patch.dict(sys.modules, {"tools": fake_tools, "tools.mcp_tool": fake_mcp}):
+            init_st = b2._ensure_mcp_discovered(timeout_s=2.0)
+            self.assertIn(init_st["state"], ("discovering", "ready"))
+            self.assertTrue(done.wait(timeout=3.0))
+            # 等 watcher 更新状态
+            deadline = time.time() + 2.0
+            while b2.inspect_runtime_capabilities()["mcp_status"]["state"] == "discovering" and time.time() < deadline:
+                time.sleep(0.02)
+        caps = b2.inspect_runtime_capabilities()
+        self.assertEqual(called["n"], 1)
+        self.assertEqual(caps["mcp_status"]["state"], "ready")
+        self.assertEqual(caps["mcp_status"]["servers_configured"], 1)
+        self.assertIn("compat_status", caps)
+        self.assertIn("deferral_core_ok", caps)
+
+        # 4. 超时不阻塞调用方
+        gate = threading.Event()
+
+        def _slow_discover() -> None:
+            gate.wait(timeout=5.0)
+
+        fake_mcp_slow = types.ModuleType("tools.mcp_tool")
+        fake_mcp_slow.discover_mcp_tools = _slow_discover  # type: ignore[attr-defined]
+        b3 = HermesAgentBackend(self.cfg_mgr)
+        t0 = time.monotonic()
+        with mock.patch.dict(sys.modules, {"tools": fake_tools, "tools.mcp_tool": fake_mcp_slow}):
+            b3._ensure_mcp_discovered(timeout_s=0.15)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.5)   # 主线程绝不被阻塞
+            deadline = time.time() + 2.0
+            while b3.inspect_runtime_capabilities()["mcp_status"]["state"] == "discovering" and time.time() < deadline:
+                time.sleep(0.02)
+        gate.set()
+        self.assertEqual(b3.inspect_runtime_capabilities()["mcp_status"]["state"], "timeout")
 
 
 if __name__ == "__main__":

@@ -562,6 +562,106 @@ class SegmentationTest(unittest.TestCase):
         self.assertAlmostEqual(meal[1].delay_s, base[1].delay_s)
 
 
+# ---------------------------------------------------------------- {{SEG}} 主动分段标记
+class SegMarkerTest(unittest.TestCase):
+    def sim(self, **kw):
+        cfg = kw.pop("cfg", {})
+        return HumanBehaviorSimulator(BehaviorConfig(**cfg), rng=StubRng(), **kw)
+
+    def texts(self, plan):
+        return [s.text for s in plan.segments]
+
+    def test_seg_marker_hard_splits_into_segments(self):
+        plan = self.sim().plan("hi", "第一句{{SEG}}第二句")
+        self.assertTrue(plan.ok)
+        self.assertEqual(self.texts(plan), ["第一句", "第二句"])
+        self.assertEqual(plan.text, "第一句\n第二句")
+        self.assertGreater(plan.segments[0].delay_s, 0)
+
+    def test_marker_tolerates_spaces_case_and_surrounding_whitespace(self):
+        plan = self.sim().plan("hi", "甲 \n{{ seg }}\n 乙{{SEG}}丙")
+        self.assertEqual(self.texts(plan), ["甲", "乙", "丙"])
+
+    def test_at_most_three_segments_extras_merge_into_third(self):
+        plan = self.sim().plan("hi", "一{{SEG}}二{{SEG}}三{{SEG}}四{{SEG}}五")
+        self.assertEqual(self.texts(plan), ["一", "二", "三\n四\n五"])
+
+    def test_empty_segments_are_dropped(self):
+        plan = self.sim().plan("hi", "{{SEG}}甲{{SEG}}{{SEG}} {{SEG}}乙{{SEG}}")
+        self.assertEqual(self.texts(plan), ["甲", "乙"])
+        self.assertEqual(self.sim().plan("hi", "{{SEG}}{{SEG}}").reason, "empty")
+
+    def test_stray_and_unclosed_markers_are_stripped_and_never_sent(self):
+        sim = self.sim()
+        self.assertEqual(self.texts(sim.plan("hi", "你好{{NOTE: x}}世界")), ["你好世界"])
+        self.assertEqual(self.texts(sim.plan("hi", "你好{{SEG")), ["你好"])            # 结尾被截断的 {{SEG
+        self.assertEqual(self.texts(sim.plan("hi", "你好{{FO")), ["你好"])             # 未闭合
+        self.assertEqual(self.texts(sim.plan("hi", "你好{{SEG}世界")), ["你好", "世界"])  # 单花括号残缺
+        self.assertEqual(self.texts(sim.plan("hi", "甲{{SEGMENT}}乙")), ["甲乙"])       # 不是 SEG，按普通标记清除
+        self.assertEqual(self.texts(sim.plan("hi", "甲{{SEG}}乙{{TAIL")), ["甲", "乙"])
+        for seg in sim.plan("hi", "a{{X}}b{{SEG}}c{{").segments:
+            self.assertNotIn("{{", seg.text)
+            self.assertNotIn("}}", seg.text)
+
+    def test_split_disabled_still_strips_marker_without_splitting(self):
+        sim = self.sim(cfg={"split_enabled": False})
+        plan = sim.plan("hi", "第一句{{SEG}}第二句{{SEG}}第三句")
+        self.assertEqual(self.texts(plan), ["第一句\n第二句\n第三句"])
+        self.assertNotIn("{{", plan.segments[0].text)
+        self.assertEqual(sim.split_text("甲{{SEG}}乙"), ["甲\n乙"])
+
+    def test_inner_long_sentence_split_is_kept_per_segment(self):
+        a = "甲" * 30 + "。" + "乙" * 30 + "。"
+        plan = self.sim().plan("hi", a + "{{SEG}}短句")
+        self.assertEqual(self.texts(plan), ["甲" * 30 + "。", "乙" * 30 + "。", "短句"])
+        self.assertAlmostEqual(plan.segments[1].delay_s, 31 / 4)
+
+    def test_total_segments_are_capped(self):
+        a = "甲" * 30 + "。" + "乙" * 30 + "。"
+        plan = self.sim().plan("hi", f"{a}{{{{SEG}}}}{a}{{{{SEG}}}}{a}")
+        self.assertEqual(len(plan.segments), 4)                         # 上限 4，而不是 6
+        joined = "".join(self.texts(plan))
+        self.assertEqual(joined, a * 3)                                 # 一个字也不丢
+
+    def test_split_text_api_handles_markers(self):
+        s = self.sim()
+        self.assertEqual(s.split_text("甲{{SEG}}乙"), ["甲", "乙"])
+        self.assertEqual(s.split_text("{{SEG}}"), [""])
+        self.assertEqual(s.split_text("普通文本"), ["普通文本"])
+        self.assertEqual(s.split_hard_segments("甲{{SEG}}乙{{SEG}}丙{{SEG}}丁"), ["甲", "乙", "丙\n丁"])
+
+    def test_no_marker_behaviour_is_unchanged(self):
+        s = self.sim()
+        text = "甲" * 30 + "。" + "乙" * 30 + "。"
+        self.assertEqual(s.split_text(text), ["甲" * 30 + "。", "乙" * 30 + "。"])
+        self.assertEqual(self.texts(s.plan("hi", "你好呀！")), ["你好呀！"])
+
+    def test_risk_word_cannot_hide_behind_seg_marker(self):
+        reasons = []
+        sim = self.sim(on_high_risk=reasons.append)
+        for raw in ("来加{{SEG}}微信聊", "加{{ SEG }}我微信", "扫{{SEG}}码"):
+            plan = sim.plan("hi", raw)
+            self.assertFalse(plan.ok, raw)
+            self.assertTrue(plan.high_risk, raw)
+        self.assertEqual(len(reasons), 3)
+
+    def test_blocked_link_cannot_be_assembled_across_segments_or_hidden_by_marker(self):
+        sim = self.sim()
+        plan = sim.plan("hi", "看 https://evil.com/a{{SEG}}好吗")
+        self.assertEqual(self.texts(plan), ["看 [链接已省略]", "好吗"])
+        self.assertEqual(sim.plan("hi", "ｅｖｉｌ．ｃｏｍ{{SEG}}x").reason, "obfuscated_link")
+
+    def test_long_text_with_markers_renders_image_without_markers(self):
+        seen = []
+        sim = self.sim(render_to_image_cb=lambda t: seen.append(t) or "IMG")
+        text = "这是一句话。" * 30 + "{{SEG}}" + "这是一句话。" * 30
+        plan = sim.plan("hi", text)
+        self.assertTrue(plan.render_to_image)
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn("{{", seen[0])
+        self.assertEqual(len(plan.segments), 1)
+
+
 # ---------------------------------------------------------------- RPA 发送器
 class FakeWeChat:
     """模拟单一前台窗口：switch 改变 title，send 记录消息实际去向。"""

@@ -310,6 +310,20 @@ _LINK_RE = re.compile(
     re.IGNORECASE | re.ASCII,
 )
 _SENTENCE_SPLIT = re.compile(r"(?<=[。！？!?\n])(?![。！？!?\n])")
+# 模型主动插入的输出标记：{{SEG}} 是硬分段；其余 {{...}}（含未闭合、被截断的）一律清掉，绝不发进微信。
+_SEG_RE = re.compile(r"\s*\{\{\s*SEG(?![A-Za-z0-9_])\s*(?:\}\}|\})?\s*", re.IGNORECASE)
+_STRAY_MARK_RE = re.compile(
+    r"\{\{[^{}\n]{0,40}\}\}"            # 闭合的 {{FOO}} / {{ foo bar }}
+    r"|\{\{\s*[A-Za-z_]\w{0,30}\}?"      # 未闭合的 {{FOO 或 {{FOO}（后面还有正文）
+    r"|\{\{[^{}\n]{0,40}$"               # 结尾处被截断的 {{xxx
+)
+_MAX_HARD_SEGMENTS = 3      # {{SEG}} 最多保留 3 段，超出部分并入第 3 段
+_MAX_TOTAL_SEGMENTS = 4     # 硬分段后段内再拆句的总段数安全上限
+
+
+def _strip_out_marks(text: str) -> str:
+    """去掉全部输出标记（{{SEG}} 与其他 {{...}}），仅用于风险词检测等只读视图。"""
+    return _STRAY_MARK_RE.sub("", _SEG_RE.sub("", text or ""))
 
 
 @dataclass
@@ -446,8 +460,41 @@ class HumanBehaviorSimulator:
         return next((w for w, nw in self._risk if nw in norm), None)
 
     # ---- 分段 ----
+    @staticmethod
+    def split_hard_segments(text: str) -> list:
+        """按模型主动插入的 {{SEG}} 硬分段标记切分（最多 3 段，超出部分合并进第 3 段），并清掉残留/未闭合的 {{...}} 标记。
+
+        没有任何标记时返回 [text.strip()]（文本全空则返回 []）。空段被丢弃。
+        """
+        parts = [_STRAY_MARK_RE.sub("", p).strip() for p in _SEG_RE.split(text or "")]
+        parts = [p for p in parts if p]
+        if len(parts) > _MAX_HARD_SEGMENTS:
+            parts = parts[:_MAX_HARD_SEGMENTS - 1] + ["\n".join(parts[_MAX_HARD_SEGMENTS - 1:])]
+        return parts
+
     def split_text(self, text: str) -> list:
-        """短文按自然句号拆为 1~2 段（取最接近中点的句界）；不足 split_min_chars 或关闭分段时不拆。"""
+        """先按 {{SEG}} 硬分段（≤3 段）；每段内部再按自然句号拆为 1~2 段（取最接近中点的句界）。
+
+        split_enabled=False 时只剥离 {{SEG}}（各段以换行连接）而不分段；段内不足 split_min_chars 时不拆；
+        总段数不超过 _MAX_TOTAL_SEGMENTS。
+        """
+        hard = self.split_hard_segments(text)
+        if not hard:
+            return [""]
+        if not self.cfg.split_enabled:
+            return ["\n".join(hard)]
+        if len(hard) == 1:
+            return self._split_sentences(hard[0])
+        out: list = []
+        for i, part in enumerate(hard):
+            remaining_hard = len(hard) - i - 1   # 后面每段至少占 1 个名额
+            pieces = self._split_sentences(part)
+            if len(pieces) > 1 and len(out) + len(pieces) + remaining_hard > _MAX_TOTAL_SEGMENTS:
+                pieces = [part]
+            out.extend(pieces)
+        return out
+
+    def _split_sentences(self, text: str) -> list:
         text = text.strip()
         if not self.cfg.split_enabled or len(text) < self.cfg.split_min_chars:
             return [text]
@@ -464,7 +511,8 @@ class HumanBehaviorSimulator:
 
     # ---- 总入口 ----
     def plan(self, incoming_text: str, reply_text: str, think_multiplier: float = 1.0) -> ReplyPlan:
-        word = self.find_risk_word(reply_text)
+        # 风险词检查看不到分段标记：否则「加{{SEG}}微信」归一化后变成「加seg微信」而绕过关键词
+        word = self.find_risk_word(_strip_out_marks(reply_text))
         if word:
             # 只拦截当前回复；是否告警/熔断由调用方通过可选回调决定
             reason = f"risk_word:{word}"
@@ -472,9 +520,11 @@ class HumanBehaviorSimulator:
                 self._on_high_risk(reason)
             return ReplyPlan(False, reason, high_risk=True)
 
-        clean = self._redact_once(reply_text).strip()
-        if not clean:
+        redacted = self._redact_once(reply_text).strip()
+        hard = self.split_hard_segments(redacted)
+        if not hard:
             return ReplyPlan(False, "empty")
+        clean = "\n".join(hard)   # 脱敏且去掉分段标记后的全文
         # 全角点号/冒号等混淆写法，NFKC 归一化后才暴露为未报备链接：整条拒发，不做部分改写
         if self._has_blocked_link(unicodedata.normalize("NFKC", clean)):
             return ReplyPlan(False, "obfuscated_link")
@@ -492,7 +542,7 @@ class HumanBehaviorSimulator:
             return ReplyPlan(True, text=clean, segments=(Segment(clean, delay_s),),
                              render_to_image=True, image=image, delay_s=delay_s)
 
-        parts = self.split_text(clean)
+        parts = self.split_text(redacted)
         segments = [Segment(parts[0], self.delay(len(incoming_text), len(parts[0]), think_multiplier))]
         for p in parts[1:]:  # 续发段：已在"思考"，只剩打字 + 抖动
             segments.append(Segment(p, self._clamp(len(p) / self.cfg.type_cps + self._jitter())))

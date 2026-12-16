@@ -24,6 +24,7 @@ import re
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -41,6 +42,7 @@ __all__ = [
     "_CURRENT_TURN_ADMIN",
     "_CURRENT_TURN_SOURCE",
     "_strip_images_from_history_msg",
+    "_extract_generated_images",
     "_is_rate_limit_text",
     "_is_rate_limit_error",
     "_is_api_error_reply",
@@ -160,6 +162,161 @@ def _strip_images_from_history_msg(msg: dict[str, Any]) -> Optional[dict[str, An
     if not text:
         return None
     return {"role": role, "content": text}
+
+
+_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+_IMAGE_GEN_TOOL_NAMES = frozenset({
+    "image_gen", "image_generate", "generate_image", "create_image", "text_to_image",
+})
+_MAX_GENERATED_IMAGE_BYTES = 20 * 1024 * 1024
+_MEDIA_PATH_RE = re.compile(
+    r"MEDIA:\s*([^\r\n\"'<>|`]+?\.(?:png|jpe?g|webp|gif))(?=\s|[\"'<>|`),;]|$)",
+    re.IGNORECASE,
+)
+_ABS_IMAGE_PATH_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_:])/[A-Za-z0-9._/+\-][^\s\"'<>|`),;\r\n]*?\.(?:png|jpe?g|webp|gif)"
+    r"|[A-Za-z]:[\\/][^\s\"'<>|`),;\r\n]+?\.(?:png|jpe?g|webp|gif))",
+    re.IGNORECASE,
+)
+
+
+def _is_valid_image_file(path: str) -> bool:
+    """校验路径为普通文件、大小在上限内且文件头匹配 PNG/JPEG/GIF/WEBP 魔数。"""
+    try:
+        st = os.stat(path)
+        if not os.path.isfile(path) or st.st_size <= 0 or st.st_size > _MAX_GENERATED_IMAGE_BYTES:
+            return False
+        with open(path, "rb") as fp:
+            hdr = fp.read(16)
+    except OSError:
+        return False
+    if hdr.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True
+    if hdr.startswith(b"\xff\xd8\xff"):
+        return True
+    if hdr.startswith((b"GIF87a", b"GIF89a")):
+        return True
+    if len(hdr) >= 12 and hdr[:4] == b"RIFF" and hdr[8:12] == b"WEBP":
+        return True
+    return False
+
+
+def _tool_name_for_msg(msg: dict[str, Any], call_id_to_name: dict[str, str]) -> str:
+    direct = str(msg.get("name") or msg.get("tool_name") or "").strip().lower()
+    if direct:
+        return direct
+    cid = str(msg.get("tool_call_id") or "").strip()
+    if cid and cid in call_id_to_name:
+        return call_id_to_name[cid]
+    return ""
+
+
+def _iter_json_strings(obj: Any, _depth: int = 0) -> Any:
+    if _depth > 8:
+        return
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from _iter_json_strings(v, _depth + 1)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            yield from _iter_json_strings(item, _depth + 1)
+
+
+def _extract_generated_images(
+    msgs: Any,
+    *,
+    max_images: int = 3,
+    min_mtime: Optional[float] = None,
+) -> list[str]:
+    """仅从本轮授权生图工具（``image_gen`` 等）的 ``role=='tool'`` 输出提取真实图片路径（验证魔数与 mtime）。"""
+    if not isinstance(msgs, list) or max_images <= 0:
+        return []
+    # 从同轮 assistant tool_calls 索引 tool_call_id -> tool_name，确保即使 tool 消息未带 name 字段也能精准验证来源
+    call_id_to_name: dict[str, str] = {}
+    for m in msgs:
+        if not isinstance(m, dict) or m.get("role") != "assistant":
+            continue
+        tcs = m.get("tool_calls")
+        if not isinstance(tcs, list):
+            continue
+        for tc in tcs:
+            if not isinstance(tc, dict):
+                continue
+            cid = str(tc.get("id") or "").strip()
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            name = str(fn.get("name") or tc.get("name") or "").strip().lower()
+            if cid and name:
+                call_id_to_name[cid] = name
+
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _try_add(raw_path: str) -> None:
+        if len(found) >= max_images:
+            return
+        cand = str(raw_path or "").strip().strip("\"'`()[]<>").rstrip(",;")
+        if not cand or "\x00" in cand:
+            return
+        low = cand.lower()
+        if low.startswith(("http://", "https://", "data:", "file://")):
+            return
+        if not os.path.isabs(cand):
+            return
+        if Path(cand).suffix.lower() not in _IMAGE_EXTS:
+            return
+        try:
+            real = os.path.realpath(cand)
+            if real in seen or not _is_valid_image_file(real):
+                return
+            if min_mtime is not None and os.path.getmtime(real) < float(min_mtime):
+                return
+        except OSError:
+            return
+        seen.add(real)
+        found.append(real)
+
+    for m in msgs:
+        if len(found) >= max_images:
+            break
+        if not isinstance(m, dict) or m.get("role") != "tool":
+            continue
+        # 严格白名单：绝不扫描 wechat_search_group_history / terminal / file 等非生图工具输出
+        tname = _tool_name_for_msg(m, call_id_to_name)
+        if tname not in _IMAGE_GEN_TOOL_NAMES:
+            continue
+        content = m.get("content")
+        texts: list[str] = []
+        if isinstance(content, str):
+            texts.append(content)
+        elif isinstance(content, list):
+            for blk in content:
+                if isinstance(blk, str):
+                    texts.append(blk)
+                elif isinstance(blk, dict):
+                    t = blk.get("text")
+                    if isinstance(t, str):
+                        texts.append(t)
+        elif isinstance(content, dict):
+            for s in _iter_json_strings(content):
+                _try_add(s)
+        for text in texts:
+            if len(found) >= max_images:
+                break
+            stripped = text.strip()
+            if stripped.startswith(("{", "[")):
+                with contextlib.suppress(Exception):
+                    parsed = json.loads(stripped)
+                    for s in _iter_json_strings(parsed):
+                        _try_add(s)
+                        for match in _MEDIA_PATH_RE.finditer(s):
+                            _try_add(match.group(1))
+            for match in _MEDIA_PATH_RE.finditer(text):
+                _try_add(match.group(1))
+            for match in _ABS_IMAGE_PATH_RE.finditer(text):
+                _try_add(match.group(0))
+    return found
 
 
 def _is_rate_limit_text(text: str) -> bool:
@@ -487,6 +644,8 @@ class TurnRequest:
     disabled_toolsets: list[str]
     ephemeral_system_prompt: str
     skip_background_review: bool
+    skip_memory: Optional[bool] = None
+    extra_toolsets: list[str] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -499,6 +658,7 @@ class TurnResult:
     failed: bool = False
     error_reason: str = ""
     interrupted: bool = False
+    generated_images: list[str] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -519,15 +679,26 @@ class HermesAgentBackend:
         send_wechat_cb: Optional[Callable[[str, str, str], dict[str, Any]]] = None,
         read_group_history_cb: Optional[Callable[[str, int], dict[str, Any]]] = None,
         search_group_history_cb: Optional[Callable[..., dict[str, Any]]] = None,
+        enable_mcp_discovery: bool = True,
     ) -> None:
         self.config_mgr = config_mgr
         self.hermes_repo = hermes_repo
         self._send_wechat_cb = send_wechat_cb
         self._read_group_history_cb = read_group_history_cb
         self._search_group_history_cb = search_group_history_cb
+        self.enable_mcp_discovery = bool(enable_mcp_discovery)
         self._persistence: Any = None
         self._bootstrapped = False
         self._boot_lock = threading.Lock()
+        self._mcp_lock = threading.Lock()
+        self._mcp_started = False
+        self.mcp_status: dict[str, Any] = {
+            "state": "not_started",
+            "servers_configured": 0,
+            "error": "",
+        }
+        self._registered_wechat_tools: list[str] = []
+        self._deferral_core_ok: bool = False
         self.last_runtime: dict[str, str] = {}
         self._running_lock = threading.Lock()
         self._running_agents: dict[str, _RunSlot] = {}
@@ -578,7 +749,92 @@ class HermesAgentBackend:
                 hermes_compat.apply_all()
             self._register_wechat_tool()
             self._init_persistence()
+            self._ensure_mcp_discovered()
             self._bootstrapped = True
+
+    def _ensure_mcp_discovered(self, timeout_s: float = 10.0) -> dict[str, Any]:
+        """非阻塞后台触发一次 Hermes MCP 工具发现（仅当 config.yaml 配置了非空 mcp_servers）。"""
+        with self._mcp_lock:
+            if self._mcp_started:
+                return dict(self.mcp_status)
+            if not self.enable_mcp_discovery:
+                self._mcp_started = True
+                self.mcp_status = {"state": "disabled", "servers_configured": 0, "error": ""}
+                return dict(self.mcp_status)
+            cfg = self.config_mgr.load()
+            mcp_servers = cfg.get("mcp_servers")
+            server_count = len(mcp_servers) if isinstance(mcp_servers, (dict, list)) else 0
+            if server_count <= 0:
+                self._mcp_started = True
+                self.mcp_status = {"state": "no_servers", "servers_configured": 0, "error": ""}
+                return dict(self.mcp_status)
+            self._mcp_started = True
+            self.mcp_status = {
+                "state": "discovering",
+                "servers_configured": server_count,
+                "error": "",
+            }
+            snap = dict(self.mcp_status)
+
+        timeout_val = max(0.1, float(timeout_s))
+
+        def _watcher() -> None:
+            outcome: dict[str, Any] = {"state": "ready", "error": ""}
+
+            def _discover() -> None:
+                try:
+                    import importlib
+                    mcp_mod = importlib.import_module("tools.mcp_tool")
+                    fn = getattr(mcp_mod, "discover_mcp_tools", None)
+                    if not callable(fn):
+                        outcome["state"] = "skipped"
+                        outcome["error"] = "tools.mcp_tool.discover_mcp_tools missing"
+                        return
+                    fn()
+                except ImportError as exc:
+                    outcome["state"] = "skipped"
+                    outcome["error"] = type(exc).__name__
+                except Exception as exc:
+                    outcome["state"] = "error"
+                    outcome["error"] = type(exc).__name__
+
+            inner = threading.Thread(target=_discover, name="hermes-mcp-discover-inner", daemon=True)
+            inner.start()
+            inner.join(timeout=timeout_val)
+            with self._mcp_lock:
+                if inner.is_alive():
+                    self.mcp_status = {
+                        "state": "timeout",
+                        "servers_configured": server_count,
+                        "error": f"discover_mcp_tools exceeded {timeout_val:.1f}s",
+                    }
+                    log.warning("Hermes MCP discovery timed out after %.1fs", timeout_val)
+                else:
+                    self.mcp_status = {
+                        "state": outcome["state"],
+                        "servers_configured": server_count,
+                        "error": outcome["error"],
+                    }
+                    if outcome["state"] == "ready":
+                        log.info("Hermes MCP discovery ready (%d server(s))", server_count)
+                    else:
+                        log.warning("Hermes MCP discovery %s: %s", outcome["state"], outcome["error"])
+
+        threading.Thread(target=_watcher, name="hermes-mcp-discover", daemon=True).start()
+        return snap
+
+    def inspect_runtime_capabilities(self) -> dict[str, Any]:
+        """只读诊断摘要，供网关 /doctor 与 Dashboard 展示。"""
+        with self._mcp_lock:
+            mcp_snap = dict(self.mcp_status)
+        return {
+            "bootstrapped": bool(self._bootstrapped),
+            "mcp_status": mcp_snap,
+            "registered_wechat_tools": list(self._registered_wechat_tools),
+            "deferral_core_ok": bool(self._deferral_core_ok),
+            "compat_status": hermes_compat.compat_status() if hermes_compat is not None else {"_state": "unavailable"},
+            "last_runtime": dict(self.last_runtime),
+        }
 
     def _load_dotenv(self) -> None:
         env_path = self.config_mgr.home / ".env"
@@ -722,14 +978,16 @@ class HermesAgentBackend:
             "tools": ["wechat_search_group_history"],
             "includes": [],
         }
-        self._mark_hermes_core_tools((
+        wechat_tools = (
             "wechat_send_message",
             "wechat_read_group_history",
             "wechat_search_group_history",
-        ))
+        )
+        self._registered_wechat_tools = list(wechat_tools)
+        self._deferral_core_ok = self._mark_hermes_core_tools(wechat_tools)
 
     @staticmethod
-    def _mark_hermes_core_tools(tool_names: tuple[str, ...]) -> None:
+    def _mark_hermes_core_tools(tool_names: tuple[str, ...]) -> bool:
         """将自定义 WeChat 工具加入 Hermes deferral 核心白名单，防止 tools.deferral 将其隐藏在 tool_search 之后。
 
         注意：采用重新绑定新容器而非就地修改共享 list，避免意外污染上游 TOOLSETS 别名引用；
@@ -755,6 +1013,7 @@ class HermesAgentBackend:
                 break
         if not updated:
             log.warning("Could not locate Hermes _HERMES_CORE_TOOLS to un-defer WeChat tools: %s", tool_names)
+        return updated
 
     def _search_handler(self, args: dict[str, Any], **_kw: Any) -> str:
         """群聊归档检索工具入口：权限与群范围只取自本轮 contextvars（模型无法伪造），具体锁群由网关回调执行。"""
@@ -852,6 +1111,18 @@ class HermesAgentBackend:
             rt.pop("_fallback_notice", None)
             rt.pop("source", None)
             rt.pop("requested_provider", None)
+            enabled_toolsets = list(req.enabled_toolsets)
+            disabled_toolsets = list(req.disabled_toolsets)
+            # 严格权限门控：仅管理员轮次允许合并 extra_toolsets，普通群友强制忽略以防提权
+            if req.is_admin and req.extra_toolsets:
+                disabled_set = set(disabled_toolsets)
+                for ts in req.extra_toolsets:
+                    name = str(ts or "").strip()
+                    if name and name not in enabled_toolsets and name not in disabled_set:
+                        enabled_toolsets.append(name)
+            # 非管理员默认跳过持久记忆读写，阻断 MEMORY.md / USER.md / 外部 plugins/memory 污染与私聊泄露
+            effective_skip_memory = (not req.is_admin) if req.skip_memory is None else bool(req.skip_memory)
+
             agent_kwargs: dict[str, Any] = {
                 "model": primary["model"],
                 "provider": rt.get("provider") or provider,
@@ -861,8 +1132,8 @@ class HermesAgentBackend:
                 "max_iterations": 25 if req.is_admin else 6,
                 "quiet_mode": True,
                 "verbose_logging": False,
-                "enabled_toolsets": list(req.enabled_toolsets),
-                "disabled_toolsets": list(req.disabled_toolsets),
+                "enabled_toolsets": enabled_toolsets,
+                "disabled_toolsets": disabled_toolsets,
                 "ephemeral_system_prompt": req.ephemeral_system_prompt or None,
                 "session_id": req.session_id,
                 "platform": "wechat",
@@ -872,7 +1143,7 @@ class HermesAgentBackend:
                 "chat_name": req.chat_name,
                 "chat_type": req.chat_type,
                 "load_soul_identity": True,
-                "skip_memory": False,
+                "skip_memory": effective_skip_memory,
                 "skip_background_review": req.skip_background_review,
                 "persistence": self._persistence,
                 "reasoning_config": reasoning_cfg,
@@ -895,6 +1166,7 @@ class HermesAgentBackend:
                     model=primary["model"],
                     interrupted=True,
                 )
+            turn_start_ts = time.time() - 2.0
             res = agent.run_conversation(
                 user_message=req.user_message,
                 conversation_history=list(req.conversation_history),
@@ -967,6 +1239,7 @@ class HermesAgentBackend:
                 )
 
             msgs = res.get("messages")
+            generated_images = _extract_generated_images(msgs, min_mtime=turn_start_ts)
             updated_hist = (
                 [clean for clean in (_strip_images_from_history_msg(m) for m in msgs if isinstance(m, dict)) if clean is not None]
                 if isinstance(msgs, list) else list(req.conversation_history)
@@ -982,6 +1255,7 @@ class HermesAgentBackend:
                 provider=actual_provider,
                 model=actual_model,
                 fallback_used=fb_active,
+                generated_images=generated_images,
             )
         finally:
             _CURRENT_TURN_ADMIN.reset(tok_admin)

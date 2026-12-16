@@ -184,11 +184,16 @@ class TrackerDiffTest(unittest.TestCase):
         self.assertEqual(t.update(1, ["12", "13", "14"]), [])        # 翻到中间
         self.assertEqual(t.update(1, [str(i) for i in range(18, 23)]), ["21", "22"])
 
-    def test_unrelated_list_becomes_new_baseline_without_replay(self):
+    def test_unrelated_list_rebases_and_recovers_unseen_tail_without_replaying_history(self):
         t = WindowMessageTracker()
         t.update(1, ["a", "b"])
-        self.assertEqual(t.update(1, ["x", "y", "@哈基米 z"]), [])
+        # 完全无关的新列表：重建基线，但把不在旧基线里的末尾消息作为「恢复消息」吐出（带标记，且有上限）
+        self.assertEqual(t.update(1, ["x", "y", "@哈基米 z"]), ["x", "y", "@哈基米 z"])
+        self.assertTrue(all(t.pop_recovered(1, r) for r in ("x", "y", "@哈基米 z")))
+        self.assertEqual(t.unaligned_count, 1)
+        # 基线已前进：之后只出新增
         self.assertEqual(t.update(1, ["x", "y", "@哈基米 z", "w"]), ["w"])
+        self.assertFalse(t.pop_recovered(1, "w"))
 
     def test_transient_empty_read_keeps_baseline(self):
         t = WindowMessageTracker()
@@ -231,7 +236,7 @@ class TrackerDiffTest(unittest.TestCase):
         self.assertEqual(t.update(1, ["3", "4", "6", "7", "8"]), ["8"])
 
     def test_retain_forgets_closed_windows(self):
-        t = WindowMessageTracker()
+        t = WindowMessageTracker(retain_grace_s=0)   # 宽限期为 0：缺席一轮即清理（旧行为）
         t.update(1, ["a"])
         t.retain([])
         self.assertEqual(t.update(1, ["a", "b"]), [])                # 重新出现 -> 重新建立基线
@@ -657,6 +662,7 @@ class PollToEventTest(unittest.TestCase):
         self.assertEqual(self.br._groups[gid], (1, "测试群(24)"))
 
     def test_closed_and_reopened_window_does_not_replay(self):
+        self.br.tracker.retain_grace_s = 0   # 关闭宽限期：窗口缺席即清基线，重开后重新建基线、不重放
         self.br.poll_once()
         saved = self.d.windows.pop(1)
         self.br.poll_once()
@@ -1029,7 +1035,7 @@ class WebSocketTest(unittest.IsolatedAsyncioTestCase):
         finally:
             br.stop()
             await asyncio.wait_for(task, 5)
-        self.assertFalse(br.emit_event(ev))                          # 断开后事件被丢弃
+        self.assertFalse(br.emit_event(ev))                          # 断开后返回 False（事件留在发件箱等重连）
 
     async def test_reconnects_with_backoff_after_drop(self):
         conns = []
@@ -1049,6 +1055,32 @@ class WebSocketTest(unittest.IsolatedAsyncioTestCase):
             await until(lambda: len(conns) >= 3)
             self.assertGreaterEqual(conns[1] - conns[0], 0.04)       # 退避间隔
             self.assertGreaterEqual(conns[2] - conns[1], 0.09)       # 指数增长
+        finally:
+            br.stop()
+            await asyncio.wait_for(task, 5)
+
+    async def test_outbox_buffered_while_down_is_flushed_in_order_after_connect(self):
+        frames = []
+
+        async def handler(ws):
+            async for raw in ws:
+                frames.append(json.loads(raw))
+
+        _, port = await self.start_server(handler)
+        br, _d = self.make(port)
+        gid = group_id_for_title("测试群")
+        # 还没连上（run_forever 尚未启动）时产生的消息不能丢
+        evs = [br.build_group_event(gid, "张三", f"断连期消息{i}") for i in range(3)]
+        for ev in evs:
+            self.assertFalse(br.emit_event(ev))
+        self.assertEqual(len(br._outbox), 3)
+        task = asyncio.create_task(br.run_forever())
+        try:
+            await until(lambda: sum(1 for f in frames if f.get("post_type") == "message") == 3)
+            got = [f for f in frames if f.get("post_type") == "message"]
+            self.assertEqual([g["message_id"] for g in got], [e["message_id"] for e in evs])
+            self.assertTrue(all(g["wx_eid"].startswith(f"{br._boot_id}:") for g in got))
+            await until(lambda: len(br._outbox) == 0)
         finally:
             br.stop()
             await asyncio.wait_for(task, 5)
@@ -1293,6 +1325,807 @@ class QuoteReplyTest(unittest.TestCase):
         })
         self.assertEqual(bad["status"], "failed")
         self.assertEqual(br.bot_names, ["新名字"])
+
+
+# ======================================================================
+# 七、Wave 1：稳定性与安全加固
+# ======================================================================
+class TrackerShrinkDebounceTest(unittest.TestCase):
+    """半渲染防抖：prev=434 cur=4 这类瞬态收缩不重置基线，也不吞随后出现的新消息。"""
+
+    HIST = [f"m{i}" for i in range(434)]
+    HALF = ["g1", "g2", "g3", "@哈基米 半渲染里的新消息"]
+
+    def test_transient_shrink_is_ignored_then_aligns_and_delivers_new_message(self):
+        t = WindowMessageTracker()
+        t.update(1, self.HIST)
+        with self.assertLogs("wechat_onebot_bridge", "INFO") as cm:
+            self.assertEqual(t.update(1, self.HALF), [])
+        self.assertTrue(any("tracker transient shrink ignored" in m for m in cm.output))
+        self.assertEqual(len(t._prev[1]), 434)                       # 旧基线原样保留
+        self.assertEqual(t.unaligned_count, 0)
+        self.assertEqual(t._reset_strikes[1], 1)
+        # 下一轮完整渲染 + 一条真正的新消息：被正常对齐并送出，strike 清零
+        self.assertEqual(t.update(1, self.HIST + ["张三: @哈基米 在吗"]), ["张三: @哈基米 在吗"])
+        self.assertNotIn(1, t._reset_strikes)
+        self.assertFalse(t.pop_recovered(1, "张三: @哈基米 在吗"))
+
+    def test_second_example_prev287_cur1(self):
+        t = WindowMessageTracker()
+        hist = [f"h{i}" for i in range(287)]
+        t.update(7, hist)
+        self.assertEqual(t.update(7, ["孤零零一行"]), [])
+        self.assertEqual(len(t._prev[7]), 287)
+        self.assertEqual(t.update(7, hist + ["新"]), ["新"])
+
+    def test_strikes_exhausted_then_rebase_recovers_tail_with_marker(self):
+        t = WindowMessageTracker()
+        t.update(1, self.HIST)
+        self.assertEqual(t.update(1, ["x1", "x2"]), [])
+        self.assertEqual(t.update(1, ["x1", "x2"]), [])
+        self.assertEqual(t.unaligned_count, 0)
+        with self.assertLogs("wechat_onebot_bridge", "WARNING") as cm:
+            out = t.update(1, ["x1", "x2"])                           # 第 3 次：strike 用尽，真正重建基线
+        self.assertTrue(any("baseline reset" in m for m in cm.output))
+        self.assertEqual(out, ["x1", "x2"])
+        self.assertTrue(t.pop_recovered(1, "x1") and t.pop_recovered(1, "x2"))
+        self.assertFalse(t.pop_recovered(1, "x1"))                    # 标记只消费一次
+        self.assertEqual(t.unaligned_count, 1)
+        self.assertEqual(t._prev[1], ["x1", "x2"])
+        self.assertNotIn(1, t._reset_strikes)
+        self.assertEqual(t.update(1, ["x1", "x2", "x3"]), ["x3"])
+
+    def test_successful_alignment_resets_strike_counter(self):
+        t = WindowMessageTracker()
+        t.update(1, self.HIST)
+        t.update(1, ["x1"])
+        t.update(1, ["x1"])
+        self.assertEqual(t._reset_strikes[1], 2)
+        self.assertEqual(t.update(1, self.HIST + ["ok"]), ["ok"])     # 恢复正常
+        self.assertEqual(t.update(1, ["y1"]), [])                     # 又能容忍 2 次
+        self.assertEqual(t.update(1, ["y1"]), [])
+        self.assertEqual(t.unaligned_count, 0)
+
+    def test_real_rebase_recovers_at_most_five_unseen_messages(self):
+        t = WindowMessageTracker()
+        t.update(1, self.HIST)
+        fresh = [f"n{i}" for i in range(10)]                          # 10 行无关列表：不是瞬态收缩
+        out = t.update(1, fresh)
+        self.assertEqual(out, fresh[-5:])
+        self.assertEqual(t.unaligned_count, 1)
+        self.assertEqual(t._prev[1], fresh)
+
+    def test_rebase_only_recovers_messages_not_in_old_baseline(self):
+        t = WindowMessageTracker()
+        t.update(1, ["a", "b", "c", "d", "e", "f", "g", "h"])
+        # 与旧基线几乎无关的新列表，其中混有一条旧消息 a：旧内容绝不重放，且恢复数量封顶 5 条
+        cur = ["a", "x1", "x2", "x3", "x4", "x5", "x6", "新来的"]
+        out = t.update(1, cur)
+        self.assertEqual(out, ["x3", "x4", "x5", "x6", "新来的"])
+        self.assertNotIn("a", out)
+        self.assertTrue(t.pop_recovered(1, "新来的"))
+        self.assertFalse(t.pop_recovered(1, "x1"))                    # 被封顶截掉的不带标记
+
+    def test_rebase_still_filters_own_and_self_sent(self):
+        t = WindowMessageTracker()
+        t.update(1, self.HIST)
+        t.register_self_sent("机器人刚发的", key=1)
+        cur = [ChatItem(f"n{i}", sender="a") for i in range(6)] + [
+            ChatItem("机器人刚发的"), ChatItem("我的气泡", is_own=True), ChatItem("a: 真新消息")]
+        out = t.update(1, cur)
+        self.assertEqual(out[-1], "a: 真新消息")
+        self.assertNotIn("机器人刚发的", out)
+        self.assertNotIn("我的气泡", out)
+
+    def test_bridge_marks_recovered_event_and_shrink_does_not_swallow_message(self):
+        d = FakeWeChat()
+        hist = [f"旧{i}" for i in range(30)]
+        d.add_window(1, "测试群", hist)
+        br = make_bridge(d)
+        br.poll_once()
+        gid = group_id_for_title("测试群")
+        # 半渲染 -> 无事件；随后完整渲染带新 @ 消息 -> 正常事件（没有 wx_recovered）
+        d.windows[1]["items"] = [ChatItem("半渲染a"), ChatItem("半渲染b")]
+        self.assertEqual(br.poll_once(), [])
+        d.windows[1]["items"] = [ChatItem(x) for x in hist] + [ChatItem("张三: @哈基米 你好")]
+        evs = br.poll_once()
+        self.assertEqual(len(evs), 1)
+        self.assertNotIn("wx_recovered", evs[0])
+        self.assertEqual(br.tracker.unaligned_count, 0)
+        # 彻底换了一批内容（非瞬态）：重建基线，@ 消息作为恢复事件送出并标记 wx_recovered
+        d.windows[1]["items"] = [ChatItem(f"全新{i}") for i in range(12)] + [ChatItem("李四: @哈基米 救命")]
+        evs = br.poll_once()
+        self.assertEqual(len(evs), 1)
+        self.assertIs(evs[0]["wx_recovered"], True)
+        self.assertEqual(evs[0]["group_id"], gid)
+        self.assertEqual(br.tracker.unaligned_count, 1)
+
+    def test_retain_grace_keeps_baseline_through_brief_disappearance(self):
+        clk = FakeClock(1000.0)
+        t = WindowMessageTracker(clock=clk)
+        self.assertEqual(t.retain_grace_s, 60.0)
+        t.update(1, ["a", "b"])
+        t.retain([])                                                  # 单轮漏扫
+        clk.advance(30)
+        t.retain([])
+        self.assertEqual(t.update(1, ["a", "b", "c"]), ["c"])         # 基线仍在，新消息不丢
+        t.retain([1])
+        self.assertNotIn(1, t._missing_since)
+
+    def test_retain_cleans_after_grace_expired_and_param_override(self):
+        clk = FakeClock(1000.0)
+        t = WindowMessageTracker(clock=clk)
+        t.update(1, ["a"])
+        t.retain([])
+        clk.advance(61)
+        t.retain([])
+        self.assertNotIn(1, t._prev)
+        self.assertNotIn(1, t._missing_since)
+        t2 = WindowMessageTracker(clock=clk)
+        t2.update(2, ["a"])
+        t2.retain([], retain_grace_s=0)                               # 传参覆盖：立即清理
+        self.assertNotIn(2, t2._prev)
+
+
+class SelfSentIsolationTest(unittest.TestCase):
+    def test_keyed_registration_only_swallows_in_its_own_window(self):
+        t = WindowMessageTracker()
+        t.update(1, ["x"])
+        t.update(2, ["x"])
+        t.register_self_sent("收到收到收到", key=1)
+        # 群 B 里群友说了同样的话：不能被群 A 的登记误吞
+        self.assertEqual(t.update(2, ["x", "李四: 收到收到收到"]), ["李四: 收到收到收到"])
+        self.assertEqual(t.update(1, ["x", "收到收到收到"]), [])       # 群 A 自己的回显照常被吞
+        self.assertEqual(t.update(1, ["x", "收到收到收到", "收到收到收到"]), ["收到收到收到"])  # 登记已被消耗
+
+    def test_unkeyed_registration_keeps_legacy_global_behaviour(self):
+        t = WindowMessageTracker()
+        t.update(1, ["x"])
+        t.update(2, ["x"])
+        t.register_self_sent("好的好的")
+        self.assertEqual(t.update(2, ["x", "好的好的"]), [])
+        self.assertEqual(t.update(1, ["x", "好的好的"]), ["好的好的"])
+
+    def test_keyed_bucket_is_consumed_before_global_bucket(self):
+        t = WindowMessageTracker()
+        t.update(1, ["x"])
+        t.register_self_sent("同文本消息", key=1)
+        t.register_self_sent("同文本消息")
+        self.assertEqual(t.update(1, ["x", "同文本消息", "同文本消息"]), [])
+        self.assertFalse(t._sent_by_key or t._sent)
+
+    def test_recent_self_sent_is_isolated_by_key(self):
+        t = WindowMessageTracker()
+        t.record_recent_self_sent("今天天气真不错我们去公园吧", key=1)
+        self.assertTrue(t.is_recent_self_sent("今天天气真不错我们去公园吧", key=1))
+        self.assertFalse(t.is_recent_self_sent("今天天气真不错我们去公园吧", key=2))
+        self.assertTrue(t.is_recent_self_sent("今天天气真不错我们去公园吧"))   # key=None：旧行为的超集
+        t.register_self_sent("另一句足够长的机器人回复", key=2)
+        self.assertTrue(t.is_recent_self_sent("另一句足够长的机器人回复", key=2))
+        self.assertFalse(t.is_recent_self_sent("另一句足够长的机器人回复", key=1))
+
+    def test_keyed_entries_expire(self):
+        clk = FakeClock(ts(14))
+        t = WindowMessageTracker(self_sent_ttl_s=10, clock=clk)
+        t.register_self_sent("临时登记", key=1)
+        clk.advance(11)
+        t.update(1, ["x"])
+        self.assertEqual(t.update(1, ["x", "临时登记"]), ["临时登记"])
+        self.assertEqual(t._sent_by_key, {})
+
+    def test_process_job_isolates_self_loop_between_groups(self):
+        d = FakeWeChat()
+        d.add_window(1, "A群", ["a"])
+        d.add_window(2, "B群", ["b"])
+        br = make_bridge(d, limiter_over={"user_cooldown_s": 0})
+        br.forward_all_group_messages = True
+        br.poll_once()
+        gid_a, gid_b = group_id_for_title("A群"), group_id_for_title("B群")
+        self.assertEqual(br.process_job(bridge_mod.SendJob(gid_a, 1, "A群", "收到收到收到", 101, 1)), "sent")
+        d.say(2, "李四: 收到收到收到")                                   # B 群群友恰好说了同样的话
+        evs = br.poll_once()
+        self.assertEqual([(e["group_id"], e["sender"]["nickname"]) for e in evs], [(gid_b, "李四")])
+        self.assertEqual(br.tracker.unaligned_count, 0)
+
+
+class OutboxTest(unittest.TestCase):
+    def _bridge(self):
+        d = FakeWeChat()
+        d.add_window(1, "测试群", ["a"])
+        br = make_bridge(d)
+        br.poll_once()
+        return br, group_id_for_title("测试群")
+
+    def test_defaults(self):
+        br, _ = self._bridge()
+        self.assertEqual(br._outbox.maxlen, 300)
+        self.assertIsNone(br._outbox_evt)
+        self.assertEqual(len(br._boot_id), 8)
+        self.assertEqual(br.outbox_dropped, 0)
+
+    def test_emit_while_disconnected_buffers_and_injects_wx_eid(self):
+        br, gid = self._bridge()
+        ev = br.build_group_event(gid, "张三", "你好")
+        self.assertFalse(br.emit_event(ev))                           # 返回值只表示是否已连接
+        self.assertEqual(len(br._outbox), 1)
+        ts_, eid, payload = br._outbox[0]
+        self.assertEqual(eid, f"{br._boot_id}:{ev['message_id']}")
+        self.assertEqual(ev["wx_eid"], eid)
+        self.assertEqual(json.loads(payload)["wx_eid"], eid)
+        self.assertEqual(ts_, br._clock())
+
+    def test_existing_wx_eid_is_preserved_and_non_message_gets_none(self):
+        br, gid = self._bridge()
+        ev = br.build_group_event(gid, "张三", "你好")
+        ev["wx_eid"] = "custom:1"
+        br.emit_event(ev)
+        self.assertEqual(br._outbox[0][1], "custom:1")
+        meta = br._meta(meta_event_type="heartbeat")
+        br.emit_event(meta)
+        self.assertNotIn("wx_eid", meta)
+
+    def test_connected_state_is_returned(self):
+        br, gid = self._bridge()
+        br._connected.set()
+        self.assertTrue(br.emit_event(br.build_group_event(gid, "张三", "x")))
+
+    def test_bounded_outbox_counts_overflow(self):
+        br, gid = self._bridge()
+        for i in range(305):
+            br.emit_event(br.build_group_event(gid, "张三", f"m{i}"))
+        self.assertEqual(len(br._outbox), 300)
+        self.assertEqual(br.outbox_dropped, 5)
+        self.assertIn("m5", br._outbox[0][2])                         # 最老的 5 条被挤掉
+
+
+class _FlakyWS:
+    def __init__(self, fail_first: int = 0):
+        self.sent, self.fail = [], fail_first
+
+    async def send(self, data):
+        if self.fail > 0:
+            self.fail -= 1
+            raise ConnectionError("down")
+        self.sent.append(data)
+
+
+class OutboxPumpTest(unittest.IsolatedAsyncioTestCase):
+    def _bridge(self):
+        d = FakeWeChat()
+        d.add_window(1, "测试群", ["a"])
+        br = make_bridge(d)
+        br.poll_once()
+        br._outbox_evt = asyncio.Event()
+        br._loop = asyncio.get_running_loop()
+        return br, group_id_for_title("测试群")
+
+    async def test_failed_send_keeps_head_and_resends_after_reconnect(self):
+        br, gid = self._bridge()
+        evs = [br.build_group_event(gid, "张三", f"m{i}") for i in range(3)]
+        for ev in evs:
+            br.emit_event(ev)
+        bad = _FlakyWS(fail_first=1)
+        with self.assertRaises(ConnectionError):
+            await br._pump_outbox(bad)
+        self.assertEqual(len(br._outbox), 3)                          # 发送失败：队首原样保留
+        good = _FlakyWS()
+        task = asyncio.create_task(br._pump_outbox(good))
+        try:
+            await until(lambda: len(good.sent) == 3 and not br._outbox)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual([json.loads(s)["message_id"] for s in good.sent], [e["message_id"] for e in evs])
+
+    async def test_expired_events_are_dropped_and_counted(self):
+        br, gid = self._bridge()
+        old = br.build_group_event(gid, "张三", "过期的")
+        br.emit_event(old)
+        br.test_clock.advance(601)
+        fresh = br.build_group_event(gid, "张三", "新鲜的")
+        br.emit_event(fresh)
+        ws = _FlakyWS()
+        task = asyncio.create_task(br._pump_outbox(ws))
+        try:
+            await until(lambda: len(ws.sent) == 1 and not br._outbox)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(json.loads(ws.sent[0])["message_id"], fresh["message_id"])
+        self.assertEqual(br.outbox_dropped, 1)
+
+    async def test_event_within_ttl_is_still_sent(self):
+        br, gid = self._bridge()
+        br.emit_event(br.build_group_event(gid, "张三", "刚好没过期"))
+        br.test_clock.advance(600)
+        ws = _FlakyWS()
+        task = asyncio.create_task(br._pump_outbox(ws))
+        try:
+            await until(lambda: len(ws.sent) == 1)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(br.outbox_dropped, 0)
+
+    async def test_emit_from_poll_thread_wakes_the_pump(self):
+        br, gid = self._bridge()
+        ws = _FlakyWS()
+        task = asyncio.create_task(br._pump_outbox(ws))
+        try:
+            await asyncio.sleep(0.05)                                 # 泵已进入等待
+            ev = br.build_group_event(gid, "张三", "跨线程")
+            await asyncio.to_thread(br.emit_event, ev)
+            await until(lambda: len(ws.sent) == 1, timeout=0.8)       # 靠 call_soon_threadsafe 即时唤醒，而非 1s 兜底
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(json.loads(ws.sent[0])["wx_eid"], ev["wx_eid"])
+
+
+class ExplicitMediaLimiterTest(unittest.TestCase):
+    """显式图片/文件发送必须与文本同走限流、熔断与夜间静默；被拦截时临时媒体仍被清理。"""
+
+    def _setup(self, **kw):
+        d = FakeWeChat()
+        d.add_window(1, "测试群", ["a"])
+        limiter_over = {"user_cooldown_s": 0}
+        limiter_over.update(kw.pop("limiter_over", {}))
+        br = make_bridge(d, limiter_over=limiter_over, **kw)
+        br.poll_once()
+        return d, br, group_id_for_title("测试群")
+
+    def _img(self):
+        path = render_text_to_png("附件")
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        return path
+
+    def _job(self, gid, text="", image=None, **kw):
+        return bridge_mod.SendJob(gid, 1, "测试群", text, kw.pop("user", 101), 1, image_path=image, **kw)
+
+    def test_pure_image_is_blocked_by_night_silence_and_cleaned_up(self):
+        d, br, gid = self._setup(start=ts(3))
+        img = self._img()
+        self.assertEqual(br.process_job(self._job(gid, image=img)), "dropped:night_silent")
+        self.assertEqual(d.sent, [])
+        self.assertFalse(os.path.exists(img))
+
+    def test_image_plus_text_is_blocked_at_night_before_anything_is_sent(self):
+        d, br, gid = self._setup(start=ts(3))
+        img = self._img()
+        self.assertEqual(br.process_job(self._job(gid, "配文", img)), "dropped:night_silent")
+        self.assertEqual(d.sent, [])
+        self.assertFalse(os.path.exists(img))
+
+    def test_pure_image_daytime_is_sent_and_counts_toward_daily_quota(self):
+        d, br, gid = self._setup(limiter_over={"daily_quota": 1})
+        img1, img2 = self._img(), self._img()
+        self.assertEqual(br.process_job(self._job(gid, image=img1)), "sent")
+        self.assertEqual(br.process_job(self._job(gid, image=img2)), "dropped:daily_quota")
+        self.assertEqual([k for k, *_ in d.sent], ["image"])
+        self.assertFalse(os.path.exists(img1) or os.path.exists(img2))
+
+    def test_image_and_text_cost_covers_both(self):
+        d, br, gid = self._setup(limiter_over={"daily_quota": 2})
+        img = self._img()
+        self.assertEqual(br.process_job(self._job(gid, "好的", img)), "sent")
+        self.assertEqual([k for k, *_ in d.sent], ["image", "text"])
+        self.assertEqual(br.process_job(self._job(gid, "再来一条")), "dropped:daily_quota")
+        d2, br2, gid2 = self._setup(limiter_over={"daily_quota": 1})
+        img2 = self._img()
+        self.assertEqual(br2.process_job(self._job(gid2, "好的", img2)), "dropped:daily_quota")
+        self.assertEqual(d2.sent, [])
+        self.assertFalse(os.path.exists(img2))
+
+    def test_circuit_breaker_blocks_explicit_image(self):
+        d, br, gid = self._setup()
+        br.limiter.report_high_risk("test")
+        img = self._img()
+        self.assertEqual(br.process_job(self._job(gid, image=img)), "dropped:circuit_open")
+        self.assertEqual(d.sent, [])
+        self.assertFalse(os.path.exists(img))
+
+    def test_group_burst_blocks_image(self):
+        d, br, gid = self._setup(limiter_over={"group_burst": 1, "group_per_minute": 1.0})
+        self.assertEqual(br.process_job(self._job(gid, "第一条")), "sent")
+        img = self._img()
+        self.assertEqual(br.process_job(self._job(gid, image=img)), "dropped:group_bucket")
+        self.assertFalse(os.path.exists(img))
+
+    def test_admin_private_night_exemption_still_applies_to_images(self):
+        d, br, gid = self._setup(start=ts(3))
+        br.admin_ids = {101}
+        img = self._img()
+        self.assertEqual(br.process_job(self._job(gid, image=img, is_private=True)), "sent")
+        self.assertEqual([k for k, *_ in d.sent], ["image"])
+        img2 = self._img()                                            # 非私聊管理员：不豁免
+        self.assertEqual(br.process_job(self._job(gid, image=img2)), "dropped:night_silent")
+
+    def test_missing_file_and_no_text_is_empty_drop(self):
+        d, br, gid = self._setup()
+        self.assertEqual(br.process_job(self._job(gid, image="Z:/不存在.png")), "dropped:empty")
+
+
+class AvatarDhashTest(unittest.TestCase):
+    @staticmethod
+    def _img(kind):
+        from PIL import Image
+        w, h = 90, 80
+        img = Image.new("L", (w, h))
+        px = img.load()
+        for y in range(h):
+            for x in range(w):
+                px[x, y] = {"desc": 255 - x * 2, "asc": x * 2}[kind]
+        return img.convert("RGB")
+
+    def test_compute_avatar_dhash_format_and_direction(self):
+        desc = bridge_mod.compute_avatar_dhash(self._img("desc"))
+        asc = bridge_mod.compute_avatar_dhash(self._img("asc"))
+        self.assertRegex(desc, r"^d:[0-9a-f]{16}$")
+        self.assertEqual(desc, "d:ffffffffffffffff")                  # 左比右亮：每一位都是 1
+        self.assertEqual(asc, "d:0000000000000000")
+        self.assertEqual(desc, bridge_mod.compute_avatar_dhash(self._img("desc")))   # 确定性
+
+    def test_hamming_tolerance(self):
+        m = bridge_mod.avatar_hash_matches
+        allowed = {"d:ffffffffffffffff"}
+        self.assertTrue(m(["d:ffffffffffffffff"], allowed))
+        self.assertTrue(m(["d:ffffffffffffffc0"], allowed))            # 6 位不同：命中
+        self.assertFalse(m(["d:ffffffffffffff80"], allowed))           # 7 位不同
+        self.assertTrue(m(["d:ffffffffffffff80"], allowed, max_hamming=7))
+        self.assertFalse(m(["d:ffffffffffffffc0"], allowed, max_hamming=5))
+        self.assertTrue(m(["D:FFFFFFFFFFFFFFC0"], {"D:ffffffffffffffff"}))   # 大小写无关
+
+    def test_legacy_8hex_is_exact_match_only(self):
+        m = bridge_mod.avatar_hash_matches
+        self.assertTrue(m(["6514106f"], {"6514106f"}))
+        self.assertTrue(m(["6514106F"], {"6514106f"}))
+        self.assertFalse(m(["6514106e"], {"6514106f"}))                # 差 1 位也不行
+        self.assertTrue(m(["deadbeef", "d:0000000000000000"], {"6514106f", "deadbeef"}))
+        self.assertFalse(m(["d:ffffffffffffffff"], {"6514106f"}))      # 新旧格式互不混比
+
+    def test_empty_allowed_or_empty_observed_never_match(self):
+        m = bridge_mod.avatar_hash_matches
+        self.assertFalse(m(["6514106f"], set()))
+        self.assertFalse(m(["d:ffffffffffffffff"], set()))
+        self.assertFalse(m([], {"6514106f"}))
+        self.assertFalse(m(["", ""], {"6514106f", "d:ffffffffffffffff"}))
+        self.assertFalse(m([""], {""}))                                # 空串不能匹配空串
+
+    def test_viewport_clipped_avatar_gets_no_hash_and_full_avatar_gets_both(self):
+        from PIL import Image, ImageDraw
+        d = FakeWeChat()
+        win = Rect(0, 0, 400, 600)
+        lst = Rect(0, 100, 400, 500)
+        img = Image.new("RGB", (400, 600), (238, 238, 240))
+        draw = ImageDraw.Draw(img)
+
+        def avatar(y1):
+            draw.rectangle((24, y1 + 6, 63, y1 + 45), fill=(40, 90, 160))
+            draw.rectangle((30, y1 + 12, 45, y1 + 28), fill=(250, 200, 20))
+            draw.rectangle((44, y1 + 30, 58, y1 + 40), fill=(220, 40, 40))
+
+        avatar(120)   # 头像 126..166：完整落在可视区 100..500 内
+        avatar(470)   # 头像 476..516：下半截被 500 的可视区下沿裁掉
+        rows = [("张三: 完整可见", Rect(0, 120, 400, 200)), ("李四: 被裁半截", Rect(0, 470, 400, 550))]
+        items = d._build_visual_chat_items(
+            1, ("k",), [(n.split(": ")[1], r) for n, r in rows], img, win, lst, 100, 500,
+            ocr_fn=lambda crops: {},
+        )
+        full, clipped = items
+        self.assertRegex(full.avatar_hash, r"^[0-9a-f]{8}$")
+        self.assertRegex(full.avatar_dhash, r"^d:[0-9a-f]{16}$")
+        self.assertEqual(clipped.avatar_hash, "")
+        self.assertEqual(clipped.avatar_dhash, "")
+        self.assertFalse(clipped.is_own)
+        # 该行之后以完整头像重新读到时才拿到哈希（并不会被缓存的空值污染）
+        img2 = Image.new("RGB", (400, 600), (238, 238, 240))
+        draw = ImageDraw.Draw(img2)
+        avatar(300)
+        again = d._build_visual_chat_items(
+            1, ("k2",), [("再来一条", Rect(0, 300, 400, 380))], img2, win, lst, 100, 500, ocr_fn=lambda crops: {})[0]
+        self.assertTrue(again.avatar_dhash.startswith("d:"))
+        self.assertEqual(again.avatar_dhash, full.avatar_dhash)        # 同一头像、同一位置：哈希稳定
+
+    def test_clipped_row_keeps_cached_nick_but_never_reuses_auth_hash(self):
+        from PIL import Image, ImageDraw
+        d = FakeWeChat()
+        win, lst = Rect(0, 0, 400, 600), Rect(0, 100, 400, 500)
+
+        def frame(y1):
+            img = Image.new("RGB", (400, 600), (238, 238, 240))
+            dr = ImageDraw.Draw(img)
+            dr.rectangle((24, y1 + 6, 63, y1 + 45), fill=(40, 90, 160))
+            dr.rectangle((30, y1 + 12, 45, y1 + 28), fill=(250, 200, 20))
+            return img
+
+        first = d._build_visual_chat_items(1, ("a",), [("同一条消息", Rect(0, 300, 400, 380))],
+                                           frame(300), win, lst, 100, 500, ocr_fn=lambda c: {})[0]
+        later = d._build_visual_chat_items(1, ("b",), [("同一条消息", Rect(0, 470, 400, 550))],
+                                           frame(470), win, lst, 100, 500, ocr_fn=lambda c: {})[0]
+        self.assertTrue(first.avatar_hash and first.avatar_dhash)
+        self.assertEqual(later.sender, first.sender)                   # 昵称仅用于显示
+        self.assertEqual((later.avatar_hash, later.avatar_dhash), ("", ""))
+
+    def test_unobservable_row_fallback_never_reuses_cached_hash(self):
+        from PIL import Image, ImageDraw
+        d = FakeWeChat()
+        win, lst = Rect(0, 0, 400, 600), Rect(0, 100, 400, 500)
+        img = Image.new("RGB", (400, 600), (238, 238, 240))
+        dr = ImageDraw.Draw(img)
+        dr.rectangle((24, 306, 63, 345), fill=(40, 90, 160))
+        dr.rectangle((30, 312, 45, 328), fill=(250, 200, 20))
+        first = d._build_visual_chat_items(1, ("a",), [("同一条消息", Rect(0, 300, 400, 380))],
+                                           img, win, lst, 100, 500, ocr_fn=lambda c: {})[0]
+        self.assertTrue(first.avatar_hash)
+        # 截图失败（win_img=None）：走缓存回落路径，昵称可显示，哈希必须为空
+        again = d._build_visual_chat_items(1, ("b",), [("同一条消息", Rect(0, 300, 400, 380))],
+                                           None, win, lst, 100, 500, ocr_fn=lambda c: {})[0]
+        self.assertEqual(again.sender, first.sender)
+        self.assertEqual((again.avatar_hash, again.avatar_dhash), ("", ""))
+
+    def test_clipped_member_with_same_text_never_inherits_admin_identity(self):
+        from PIL import Image, ImageDraw
+        d = FakeWeChat()
+        win, lst = Rect(0, 0, 400, 600), Rect(0, 100, 400, 500)
+
+        def frame(y1):
+            img = Image.new("RGB", (400, 600), (238, 238, 240))
+            dr = ImageDraw.Draw(img)
+            dr.rectangle((24, y1 + 6, 63, y1 + 45), fill=(40, 90, 160))
+            dr.rectangle((30, y1 + 12, 45, y1 + 28), fill=(250, 200, 20))
+            return img
+
+        # 管理员 Alice 完整可见地发了一句话
+        admin_row = d._build_visual_chat_items(
+            1, ("a",), [("收到请回复", Rect(0, 300, 400, 380))], frame(300), win, lst, 100, 500,
+            ocr_fn=lambda c: {h: "Alice" for h in c})[0]
+        self.assertEqual(admin_row.sender, "Alice")
+        cfg = copy.deepcopy(TEST_CONFIG)
+        cfg.update(admin_users=["Alice"],
+                   admin_avatar_hashes=[admin_row.avatar_dhash, admin_row.avatar_hash])
+        br = OneBotWSBridge(cfg, FakeWeChat(), clock=FakeClock(ts(14)), sleep=lambda s: None)
+        gid = group_id_for_title("测试群")
+        ok = br.build_group_event(gid, "Alice", "收到请回复", avatar_hash=admin_row.avatar_hash,
+                                  avatar_dhash=admin_row.avatar_dhash)
+        self.assertEqual(ok["sender"]["role"], "admin")
+        # 普通群友随后发完全相同文本，头像被视口裁切：不得继承管理员
+        clipped = d._build_visual_chat_items(
+            1, ("b",), [("收到请回复", Rect(0, 470, 400, 550))], frame(470), win, lst, 100, 500,
+            ocr_fn=lambda c: {})[0]
+        self.assertEqual((clipped.avatar_hash, clipped.avatar_dhash), ("", ""))
+        ev = br.build_group_event(gid, clipped.sender, "收到请回复",
+                                  avatar_hash=clipped.avatar_hash, avatar_dhash=clipped.avatar_dhash)
+        self.assertEqual(ev["sender"]["role"], "member")
+        self.assertNotEqual(ev["user_id"], user_id_for_name("Alice"))
+
+
+class StrictBoolAndConfigTest(unittest.TestCase):
+    def test_strict_bool_only_accepts_real_bool(self):
+        sb = bridge_mod._strict_bool
+        self.assertTrue(sb(True))
+        self.assertFalse(sb(False, True))
+        for bad in ("false", "False", "0", "no", "true", "1", 1, 0, None, [], {}):
+            self.assertFalse(sb(bad), bad)
+        self.assertTrue(sb("true", True))                              # 非 bool 一律回落 default
+
+    def test_string_false_does_not_enable_unverified_admin(self):
+        for raw in ("false", "0", "true", "1", 1):
+            cfg = copy.deepcopy(TEST_CONFIG)
+            cfg.update(admin_users=["Alice"], admin_avatar_hashes=[], allow_unverified_group_admin=raw)
+            br = OneBotWSBridge(cfg, FakeWeChat(), clock=FakeClock(ts(14)), sleep=lambda s: None)
+            self.assertFalse(br.allow_unverified_group_admin, raw)
+            with self.assertLogs("wechat_onebot_bridge", "INFO"):
+                ev = br.build_group_event(group_id_for_title("测试群"), "Alice", "hi")
+            self.assertEqual(ev["sender"]["role"], "member")
+
+    def test_null_admin_avatar_hashes_does_not_crash(self):
+        cfg = copy.deepcopy(TEST_CONFIG)
+        cfg.update(admin_users=["Alice"], admin_avatar_hashes=None)
+        br = OneBotWSBridge(cfg, FakeWeChat(), clock=FakeClock(ts(14)), sleep=lambda s: None)
+        self.assertEqual(br.admin_avatar_hashes, set())
+
+    def test_private_branch_releases_pending_avatar_queues(self):
+        class PrivFake(FakeWeChat):
+            def is_private_title(self, title):
+                return title == "Alice"
+
+        d = PrivFake()
+        d.add_window(1, "Alice", ["seed"])
+        br = make_bridge(d)
+        br.poll_once()                                                 # 建立基线
+        d.windows[1]["items"].append(
+            ChatItem("你好呀", False, "Alice", "", "aabbccdd", "d:" + "0" * 16))
+        br.poll_once()
+        self.assertEqual(br.tracker._pending_avatars, {})
+        self.assertEqual(br.tracker._pending_dhashes, {})
+
+class GroupAdminVerificationTest(unittest.TestCase):
+    def _br(self, hashes=(), **extra):
+        cfg = copy.deepcopy(TEST_CONFIG)
+        cfg.update(admin_users=["Alice"], admin_avatar_hashes=list(hashes), **extra)
+        br = OneBotWSBridge(cfg, FakeWeChat(), clock=FakeClock(ts(14)), sleep=lambda s: None)
+        return br, group_id_for_title("测试群")
+
+    def test_empty_hash_list_never_promotes_by_nickname_alone(self):
+        br, gid = self._br()
+        self.assertEqual(br.admin_avatar_hashes, set())
+        with self.assertLogs("wechat_onebot_bridge", "WARNING"):
+            ev = br.build_group_event(gid, "Alice", "hi", avatar_hash="aaaa1111", avatar_dhash="d:" + "0" * 16)
+        self.assertEqual(ev["sender"]["role"], "member")
+        self.assertNotEqual(ev["user_id"], user_id_for_name("Alice"))
+        ev2 = br.build_group_event(gid, "Alice", "hi")                 # 连头像都没观测到
+        self.assertEqual(ev2["sender"]["role"], "member")
+        self.assertNotEqual(ev2["user_id"], user_id_for_name("Alice"))
+
+    def test_explicit_opt_in_allows_nickname_only_admin(self):
+        br, gid = self._br(allow_unverified_group_admin=True)
+        ev = br.build_group_event(gid, "Alice", "hi")
+        self.assertEqual((ev["sender"]["role"], ev["user_id"]), ("admin", user_id_for_name("Alice")))
+
+    def test_opt_in_does_not_weaken_configured_hashes(self):
+        br, gid = self._br(hashes=["6514106f"], allow_unverified_group_admin=True)
+        ev = br.build_group_event(gid, "Alice", "hi", avatar_hash="deadbeef")
+        self.assertEqual(ev["sender"]["role"], "member")
+
+    def test_non_admin_nickname_is_member_either_way(self):
+        br, gid = self._br()
+        ev = br.build_group_event(gid, "路人", "hi", avatar_hash="aaaa1111")
+        self.assertEqual((ev["sender"]["role"], ev["user_id"]), ("member", user_id_for_name("路人")))
+
+    def test_legacy_hash_exact_and_dhash_hamming(self):
+        base = "d:" + "f" * 16
+        br, gid = self._br(hashes=["6514106f", base])
+        real = br.build_group_event(gid, "Alice", "a", avatar_hash="6514106F")
+        self.assertEqual((real["sender"]["role"], real["user_id"]), ("admin", user_id_for_name("Alice")))
+        near = br.build_group_event(gid, "Alice", "b", avatar_hash="deadbeef", avatar_dhash="d:" + "f" * 14 + "c0")
+        self.assertEqual(near["sender"]["role"], "admin")              # dHash 6 位以内：命中
+        self.assertEqual(near["sender"]["avatar_dhash"], "d:" + "f" * 14 + "c0")
+        self.assertEqual(near["sender"]["avatar_hash"], "deadbeef")
+        far = br.build_group_event(gid, "Alice", "c", avatar_hash="deadbeef", avatar_dhash="d:" + "0" * 16)
+        self.assertEqual(far["sender"]["role"], "member")
+        self.assertNotEqual(far["user_id"], user_id_for_name("Alice"))
+
+    def test_missing_avatar_with_configured_hashes_demotes_without_spoof_warning(self):
+        br, gid = self._br(hashes=["6514106f"])
+        with self.assertNoLogs("wechat_onebot_bridge", "WARNING"):
+            ev = br.build_group_event(gid, "Alice", "hi")             # 头像被视口裁掉：无哈希
+        self.assertEqual(ev["sender"]["role"], "member")
+        self.assertNotIn("avatar_hash", ev["sender"])
+        self.assertNotIn("avatar_dhash", ev["sender"])
+
+    def test_dhash_travels_poll_to_event(self):
+        d = FakeWeChat()
+        d.add_window(1, "测试群", ["a"])
+        br = make_bridge(d)
+        br.poll_once()
+        d.windows[1]["items"].append(ChatItem("张三: @哈基米 你好", False, "", "", "aaaa1111", "d:" + "a" * 16))
+        ev = br.poll_once()[0]
+        self.assertEqual(ev["sender"]["avatar_hash"], "aaaa1111")
+        self.assertEqual(ev["sender"]["avatar_dhash"], "d:" + "a" * 16)
+
+
+class HeartbeatObservabilityTest(unittest.TestCase):
+    def _bridge(self, td, **drv_attrs):
+        d = FakeWeChat()
+        d.add_window(1, "测试群", ["a"])
+        for k, v in drv_attrs.items():
+            setattr(d, k, v)
+        cfg = copy.deepcopy(TEST_CONFIG)
+        cfg["heartbeat_file"] = os.path.join(td, "hb.json")
+        clock = FakeClock(1_800_000_000.0)
+        br = OneBotWSBridge(cfg, d, clock=clock, sleep=lambda s: None,
+                            limiter=AntiBanRateLimiter(build_limiter_config(cfg["limiter"]), clock))
+        return br, d, clock
+
+    @staticmethod
+    def _read(br):
+        with open(br.heartbeat_file, encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_new_fields_and_legacy_fields_present(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            br, d, _clk = self._bridge(td, atspi_errors=4)
+            br.poll_once()
+            hb = self._read(br)
+            for k in ("ts", "windows", "logged_in", "connected"):      # watchdog.sh / Dashboard 依赖的老字段
+                self.assertIn(k, hb)
+            self.assertEqual((hb["windows"], hb["logged_in"], hb["connected"]), (1, True, False))
+            self.assertEqual(hb["status"], "online")
+            self.assertEqual(hb["atspi_errors"], 4)
+            self.assertEqual((hb["unaligned_count"], hb["outbox_len"]), (0, 0))
+            self.assertIsInstance(hb["poll_ms_p95"], float)
+            self.assertGreaterEqual(hb["poll_ms_p95"], 0.0)
+
+    def test_p95_over_last_30_polls(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            br, _d, _clk = self._bridge(td)
+            br._poll_ms.extend(range(1, 41))                           # 只保留最近 30 次：11..40
+            self.assertEqual(len(br._poll_ms), 30)
+            self.assertEqual(br._poll_ms_p95(), 39.0)                  # ceil(0.95*30)=29 -> 第 29 个 = 39
+            br._poll_ms.clear()
+            self.assertEqual(br._poll_ms_p95(), 0.0)
+            br._poll_ms.append(12.34)
+            self.assertEqual(br._poll_ms_p95(), 12.3)
+
+    def test_poll_duration_is_measured_in_milliseconds(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            br, _d, _clk = self._bridge(td)
+            ticks = iter([10.0, 10.25])
+            br._perf = lambda: next(ticks)
+            br.poll_once()
+            self.assertEqual(list(br._poll_ms), [250.0])
+            self.assertEqual(self._read(br)["poll_ms_p95"], 250.0)
+
+    def test_counts_unaligned_and_outbox_len(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            br, d, _clk = self._bridge(td)
+            d.windows[1]["items"] = [ChatItem(f"h{i}") for i in range(20)]
+            br.poll_once()
+            d.windows[1]["items"] = [ChatItem(f"n{i}") for i in range(10)]     # 非瞬态：真重建基线
+            br.poll_once()
+            br.emit_event(br.build_group_event(group_id_for_title("测试群"), "张三", "x"))
+            br._write_heartbeat(1, force=True)
+            hb = self._read(br)
+            self.assertEqual(hb["unaligned_count"], 1)
+            self.assertEqual(hb["outbox_len"], 1)
+
+    def test_status_login_required_when_no_windows(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            br, d, _clk = self._bridge(td)
+            d.windows.clear()
+            br.poll_once()
+            hb = self._read(br)
+            self.assertEqual((hb["windows"], hb["logged_in"], hb["status"]), (0, False, "login_required"))
+
+    def test_status_driver_stalled_after_consecutive_failed_polls(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            br, d, clk = self._bridge(td)
+            d.read_items = lambda h: (_ for _ in ()).throw(RuntimeError("atspi hang"))
+            for _ in range(3):
+                with self.assertLogs("wechat_onebot_bridge", "WARNING"):
+                    br.poll_once()
+                clk.advance(31)                                        # 越过写入节流
+            hb = self._read(br)
+            self.assertEqual(hb["status"], "driver_stalled")
+            self.assertEqual(hb["atspi_errors"], 3)                    # 每次整窗读取失败都计入
+            d.read_items = lambda h: [ChatItem("a")]
+            br.poll_once()
+            br._write_heartbeat(1, force=True)
+            self.assertEqual(self._read(br)["status"], "online")       # 恢复后回到 online
+
+    def test_status_driver_stalled_when_single_poll_is_too_slow(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            br, _d, _clk = self._bridge(td)
+            ticks = iter([0.0, 45.0])
+            br._perf = lambda: next(ticks)
+            br.poll_once()
+            self.assertEqual(self._read(br)["status"], "driver_stalled")
+
+    def test_non_numeric_driver_attribute_is_ignored(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            br, _d, _clk = self._bridge(td, atspi_errors="n/a")
+            self.assertEqual(br._atspi_errors(), 0)
+
+
+class BridgeSegMarkerTest(unittest.TestCase):
+    def test_process_job_sends_each_seg_marker_part_as_own_message(self):
+        d = FakeWeChat()
+        d.add_window(1, "测试群", ["a"])
+        br = make_bridge(d, limiter_over={"user_cooldown_s": 0})
+        br.poll_once()
+        gid = group_id_for_title("测试群")
+        res = br.process_job(bridge_mod.SendJob(gid, 1, "测试群", "先说这个{{SEG}}再说那个{{SEG}}最后一句{{SEG", 101, 1))
+        self.assertEqual(res, "sent")
+        self.assertEqual([p for k, _h, p in d.sent if k == "text"], ["先说这个", "再说那个", "最后一句"])
+        self.assertEqual(br.poll_once(), [])                          # 三段回显都被防自回环吞掉，没有残留标记
 
 
 if __name__ == "__main__":

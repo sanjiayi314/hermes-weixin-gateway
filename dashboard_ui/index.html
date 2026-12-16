@@ -95,6 +95,16 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
         </div>
       </div>
 
+      <div class="card" id="telemetryCard">
+        <div class="card-head">
+          <h2 id="h-telemetry">运行遥测与工具能力</h2>
+          <span id="telemetryRev" class="badge num"></span>
+        </div>
+        <dl id="telemetryKv" class="kv kv-inline"></dl>
+        <h3 id="h-tools" class="subhead">三种角色的有效工具集</h3>
+        <dl id="telemetryTools" class="kv" aria-labelledby="h-tools"></dl>
+      </div>
+
       <div class="card">
         <div class="card-head"><h2 id="h-sessions">短期会话</h2></div>
         <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="h-sessions">
@@ -108,7 +118,7 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
       <div class="grid-2">
         <div class="card">
           <h2>群成员头像哈希</h2>
-          <p class="muted small">管理员换头像后，用这里的值更新 config.json 的 admin_avatar_hashes。</p>
+          <p class="muted small">支持旧 8 位 hex 与 64 位 dHash（<code>d:&lt;16位hex&gt;</code>）。管理员换头像后，在私聊发 <code>/trust</code> 获取 6 位验证码并在群里发出，即可自动绑定 dHash；也可在「系统设置 → 白名单与权限」手动填入。</p>
           <ul id="avatarList" class="list"></ul>
         </div>
         <div class="card">
@@ -122,12 +132,12 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
     <section id="sec-archive" class="section" data-section="archive" aria-labelledby="h-archive" hidden>
       <div class="section-head"><h1 id="h-archive">群聊记录搜索</h1></div>
       <form id="searchForm" class="card form-grid">
-        <label class="field"><span>群聊</span><select id="sGroup"><option value="">全部群聊</option></select></label>
-        <label class="field"><span>关键词</span><input id="sQuery" type="search" maxlength="200" placeholder="空格分隔多个词"></label>
-        <label class="field"><span>发言人</span><input id="sSender" type="text" maxlength="64"></label>
-        <label class="field"><span>最近天数</span><input id="sDays" type="number" min="0" step="any" inputmode="decimal"></label>
-        <label class="field"><span>开始日期</span><input id="sSince" type="date"></label>
-        <label class="field"><span>结束日期</span><input id="sUntil" type="date"></label>
+        <label class="field"><span>群聊</span><select id="sGroup" name="group_id"><option value="">全部群聊</option></select></label>
+        <label class="field"><span>关键词</span><input id="sQuery" name="query" type="search" maxlength="200" placeholder="空格分隔多个词"></label>
+        <label class="field"><span>发言人</span><input id="sSender" name="sender" type="text" maxlength="64" autocorrect="off" autocapitalize="none" spellcheck="false"></label>
+        <label class="field"><span>最近天数</span><input id="sDays" name="days" type="number" min="0" step="any" inputmode="decimal"></label>
+        <label class="field"><span>开始日期</span><input id="sSince" name="since" type="date"></label>
+        <label class="field"><span>结束日期</span><input id="sUntil" name="until" type="date"></label>
         <div class="form-actions">
           <button class="btn primary" type="submit">搜索</button>
           <button class="btn" type="reset">清空条件</button>
@@ -158,11 +168,11 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
           <dl id="modelInfo" class="kv"></dl>
           <form id="modelForm" class="stack">
             <label class="field"><span>切换模型</span>
-              <input id="mModel" type="text" list="modelOptions" maxlength="200" placeholder="如 hydrogen 或 google/gemini-2.5-pro" autocomplete="off">
+              <input id="mModel" name="model" type="text" list="modelOptions" maxlength="200" placeholder="如 hydrogen 或 google/gemini-2.5-pro" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
             </label>
             <datalist id="modelOptions"></datalist>
             <label class="field"><span>思考强度</span>
-              <select id="mEffort">
+              <select id="mEffort" name="reasoning_effort">
                 <option value="">保持不变</option>
                 <option value="default">default</option>
                 <option value="off">off</option>
@@ -201,12 +211,40 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
             <span id="docStatus" class="badge"></span>
             <span id="docCounter" class="muted small num"></span>
           </div>
-          <textarea id="docEditor" class="editor" spellcheck="false" aria-label="文档内容"></textarea>
+          <textarea id="docEditor" name="doc_content" class="editor" spellcheck="false" aria-label="文档内容"></textarea>
           <div class="form-actions">
             <button id="docReload" class="btn" type="button">重新加载</button>
             <button id="docSave" class="btn primary" type="button">保存</button>
           </div>
         </div>
+      </div>
+
+      <div class="card" id="gpCard">
+        <div class="card-head">
+          <h2 id="h-gp">群聊只读画像（Group Profiles）</h2>
+          <span id="gpState" class="badge"></span>
+        </div>
+        <p class="hint">每个群一份简短画像（人设、梗、禁忌话题等），仅在该群回复时注入提示词，<strong>不会</strong>写入 MEMORY.md。保存时自动脱敏手机号 / 邮箱 / 密钥 / 证件号、剥离 XML 标签，并按 UTF-8 截断到 1500 字节。</p>
+        <form id="gpForm" class="stack" aria-labelledby="h-gp">
+          <fieldset class="fieldset">
+            <legend>画像编辑</legend>
+            <label class="field"><span>选择群聊</span>
+              <select id="gpSelect" name="group_id" required></select>
+            </label>
+            <div class="doc-meta">
+              <span id="gpStatus" class="badge"></span>
+              <span id="gpCounter" class="muted small num"></span>
+            </div>
+            <label class="field"><span>画像内容（Markdown 纯文本）</span>
+              <textarea id="gpEditor" name="content" class="editor gp-editor" rows="10" maxlength="16384" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="例如：这是一个 5 人游戏群，常聊原神与黑话，不要主动提工作话题。"></textarea>
+            </label>
+            <div class="form-actions">
+              <button id="gpReload" class="btn" type="button">重新加载</button>
+              <button id="gpDelete" class="btn danger" type="button">删除画像</button>
+              <button id="gpSave" class="btn primary" type="submit">保存画像</button>
+            </div>
+          </fieldset>
+        </form>
       </div>
     </section>
 
@@ -319,6 +357,59 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
                 </div>
               </fieldset>
 
+              <fieldset class="fieldset">
+                <legend>群聊防刷屏聚合（GWW）</legend>
+                <p class="hint">群友连发多条消息时先短暂等待并合并成一轮再回复，避免逐条触发。等待窗口随连发自动延长，但不超过最长等待。</p>
+                <label class="check"><input id="setGwwEnable" name="gww_enable" type="checkbox"> <span>启用 GWW 消息聚合</span></label>
+                <div class="form-grid">
+                  <label class="field"><span>基础等待（秒，0 - 30）</span>
+                    <input id="setGwwBase" name="gww_base_wait_s" type="number" min="0" max="30" step="0.1" required>
+                  </label>
+                  <label class="field"><span>连发延长（秒，0 - 30）</span>
+                    <input id="setGwwExtend" name="gww_burst_extend_s" type="number" min="0" max="30" step="0.1" required>
+                  </label>
+                  <label class="field"><span>最长等待（秒，0 - 60）</span>
+                    <input id="setGwwMax" name="gww_max_wait_s" type="number" min="0" max="60" step="0.1" required>
+                  </label>
+                  <label class="field"><span>单轮最多合并消息数（1 - 50）</span>
+                    <input id="setGwwMsgs" name="gww_max_messages" type="number" min="1" max="50" step="1" required>
+                  </label>
+                </div>
+              </fieldset>
+
+              <fieldset class="fieldset">
+                <legend>两阶段读空气决策器（Decider）</legend>
+                <p class="hint">无 @ 插话前先让一个小模型判断「该不该接话」。影子模式只记录判断、不真正拦截。API Key 只能写在 config.json 中，面板不显示也不提交。</p>
+                <div class="check-group">
+                  <label class="check"><input id="setDecEnable" name="decider_enable" type="checkbox"> <span>启用读空气决策器</span></label>
+                  <label class="check"><input id="setDecShadow" name="decider_shadow_mode" type="checkbox"> <span>影子模式（只记录，不影响是否回复）</span></label>
+                </div>
+                <div class="form-grid">
+                  <label class="field"><span>决策模型名（留空 = 沿用默认）</span>
+                    <input id="setDecModel" name="decider_model" type="text" maxlength="120" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="例如：gemini-2.5-flash">
+                  </label>
+                  <label class="field"><span>接口地址 base_url（http(s)，留空 = 默认）</span>
+                    <input id="setDecUrl" name="decider_base_url" type="url" maxlength="300" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="https://api.example.com/v1">
+                  </label>
+                  <label class="field"><span>请求超时（秒，0.1 - 120）</span>
+                    <input id="setDecTimeout" name="decider_timeout_s" type="number" min="0.1" max="120" step="0.1" required>
+                  </label>
+                  <label class="field"><span>最低置信度（0 - 1）</span>
+                    <input id="setDecConf" name="decider_min_confidence" type="number" min="0" max="1" step="0.01" required>
+                  </label>
+                  <label class="field"><span>疲劳统计窗口（秒，0 - 86400）</span>
+                    <input id="setDecFatigueWin" name="decider_fatigue_window_s" type="number" min="0" max="86400" step="1" required>
+                  </label>
+                  <label class="field"><span>窗口内最多主动回复（0 - 1000 次）</span>
+                    <input id="setDecFatigueMax" name="decider_fatigue_max_replies" type="number" min="0" max="1000" step="1" required>
+                  </label>
+                </div>
+                <label class="field">
+                  <span>感兴趣的话题（每行一个，最多 20 条，每条 40 字以内）</span>
+                  <textarea id="setDecTopics" name="decider_interest_topics" class="compact-area" rows="3" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="例如：原神&#10;显卡选购"></textarea>
+                </label>
+              </fieldset>
+
               <div class="form-actions">
                 <button class="btn primary" type="submit">保存触发与插话设置</button>
               </div>
@@ -377,6 +468,20 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
                 </div>
               </fieldset>
 
+              <fieldset class="fieldset">
+                <legend>群画像、共享记忆与图片缓存</legend>
+                <div class="check-group">
+                  <label class="check"><input id="setGpEnable" name="group_profile_enable" type="checkbox"> <span>群聊回复时注入本群只读画像（在「记忆与人设」页编辑）</span></label>
+                  <label class="check"><input id="setShareMem" name="share_memory_in_group" type="checkbox"> <span>允许群内管理员读写共享长期记忆（默认关闭，防止私聊内容泄露到群里）</span></label>
+                  <label class="check"><input id="setImgCacheEnable" name="image_cache_enable" type="checkbox"> <span>启用图片描述缓存（相同图片不重复调用视觉模型）</span></label>
+                </div>
+                <div class="form-grid">
+                  <label class="field"><span>图片缓存保留天数（0 - 3650）</span>
+                    <input id="setImgCacheTtl" name="image_cache_ttl_days" type="number" min="0" max="3650" step="1" required>
+                  </label>
+                </div>
+              </fieldset>
+
               <div class="form-actions">
                 <button class="btn primary" type="submit">保存上下文与记忆设置</button>
               </div>
@@ -404,21 +509,31 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
 
               <fieldset class="fieldset">
                 <legend>管理员与头像哈希双重校验</legend>
-                <p class="hint">配置了管理员昵称时必须至少保留 1 个 8 位头像哈希（面板会拦截清空操作），确保群内仅同时命中昵称与头像哈希的成员获得管理员权限，改名冒充自动降级为普通群友。</p>
+                <p class="hint">配置了管理员昵称时必须至少保留 1 个头像哈希（面板会拦截清空操作），确保群内仅同时命中昵称与头像哈希的成员获得管理员权限，改名冒充自动降级为普通群友。支持 8 位旧 hex 与 64 位 dHash（<code>d:&lt;16位hex&gt;</code>）。在私聊里向机器人发 <code>/trust</code> 获取 6 位验证码，120 秒内在群里发出，即可自动绑定你当前头像的 dHash。</p>
                 <div class="form-grid">
                   <label class="field">
                     <span>管理员微信昵称（每行一个）</span>
                     <textarea id="setAdminUsers" name="admin_users" class="compact-area" rows="3" autocorrect="off" autocapitalize="none" spellcheck="false"></textarea>
                   </label>
                   <label class="field">
-                    <span>管理员 8 位头像哈希（每行一个 8 位十六进制）</span>
-                    <textarea id="setAdminHashes" name="admin_avatar_hashes" class="compact-area mono" rows="3" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="例如：a1b2c3d4"></textarea>
+                    <span>管理员头像哈希（每行一个：8 位 hex 或 d:+16 位 hex）</span>
+                    <textarea id="setAdminHashes" name="admin_avatar_hashes" class="compact-area mono" rows="3" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="例如：a1b2c3d4 或 d:0123456789abcdef"></textarea>
                   </label>
                 </div>
                 <div class="helper-box">
                   <span class="muted small">最近观测到的群成员头像哈希（点击快捷填入）：</span>
                   <div id="observedHashChips" class="chips"></div>
                 </div>
+              </fieldset>
+
+              <fieldset class="fieldset">
+                <legend>群内管理员工具权限</legend>
+                <p class="hint">安全说明：默认关闭。关闭时，群内管理员只开放只读工具与斜杠命令（/model /preset 等），Shell 与文件读写仅限管理员私聊。开启后，通过校验的群管理员在 @ 机器人时与私聊同级，请确认头像哈希已正确配置。</p>
+                <label class="check"><input id="setGroupAdminFull" name="group_admin_full_tools" type="checkbox"> <span>允许群内管理员使用完整工具（Shell / 文件读写 / 跨窗发信）</span></label>
+                <label class="field">
+                  <span>管理员额外工具集 admin_extra_toolsets（每行一个 toolset 名，如 <code>image_gen</code> 或 MCP 工具集；仅管理员完整工具轮次生效，最多 20 个）</span>
+                  <textarea id="setExtraToolsets" name="admin_extra_toolsets" class="compact-area mono" rows="3" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="例如：image_gen"></textarea>
+                </label>
               </fieldset>
 
               <div class="form-actions">
@@ -470,6 +585,15 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
                   </label>
                   <label class="field"><span>风控熔断冷却（秒）</span>
                     <input id="setBreakerCd" name="breaker_cooldown_s" type="number" min="10" max="86400" step="10" required>
+                  </label>
+                </div>
+              </fieldset>
+
+              <fieldset class="fieldset">
+                <legend>联网搜索配额</legend>
+                <div class="form-grid">
+                  <label class="field"><span>每群每日联网搜索配额（次，0 = 不限，最大 10000）</span>
+                    <input id="setWebQuota" name="web_search_daily_quota" type="number" min="0" max="10000" step="1" required>
                   </label>
                 </div>
               </fieldset>
@@ -530,6 +654,7 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
                     </label>
                   </div>
                 </div>
+                <label class="check"><input id="setSegHint" name="seg_split_hint" type="checkbox"> <span>提示模型在群聊中可用 <code>{{SEG}}</code> 主动把回复分成 2~3 段短消息发送</span></label>
               </fieldset>
 
               <details class="disclosure">
@@ -583,9 +708,9 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
             <button role="tab" type="button" data-log="bridge" aria-selected="false" tabindex="-1">Bridge</button>
           </div>
           <label class="field inline"><span>行数</span>
-            <select id="logLines"><option>100</option><option selected>150</option><option>300</option><option>500</option></select>
+            <select id="logLines" name="lines"><option>100</option><option selected>150</option><option>300</option><option>500</option></select>
           </label>
-          <label class="check"><input id="logAuto" type="checkbox"> <span>每 5 秒自动刷新</span></label>
+          <label class="check"><input id="logAuto" name="auto_refresh" type="checkbox"> <span>每 5 秒自动刷新</span></label>
           <button id="logRefresh" class="btn" type="button">刷新</button>
           <button id="logCopy" class="btn" type="button">复制</button>
         </div>

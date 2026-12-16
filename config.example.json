@@ -35,6 +35,39 @@
   "max_history_messages": 30,
   "group_archive_retention_days": 90,
   "group_archive_max_per_group": 50000,
+  "group_admin_full_tools": false,
+  "share_memory_in_group": false,
+  "admin_extra_toolsets": [],
+  "seg_split_hint": false,
+  "web_search_daily_quota": 0,
+  "stale_event_age_s": 90.0,
+  "backup_status_file": "",
+  "gww": {
+    "enable": false,
+    "base_wait_s": 1.2,
+    "burst_extend_s": 1.0,
+    "max_wait_s": 4.5,
+    "max_messages": 6
+  },
+  "decider": {
+    "enable": false,
+    "shadow_mode": false,
+    "model": "",
+    "base_url": "",
+    "api_key": "",
+    "timeout_s": 6.0,
+    "min_confidence": 0.65,
+    "interest_topics": [],
+    "fatigue_window_s": 300.0,
+    "fatigue_max_replies": 3
+  },
+  "image_cache": {
+    "enable": true,
+    "ttl_days": 30
+  },
+  "group_profile": {
+    "enable": true
+  },
   "group_context": {
     "enable": true,
     "max_messages": 30,

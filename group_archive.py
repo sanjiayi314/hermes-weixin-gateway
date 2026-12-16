@@ -14,7 +14,9 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import sqlite3
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -505,6 +507,41 @@ class GroupMessageArchive:
         return [_row_to_dict(r) for r in reversed(prev)] + [_row_to_dict(anchor)] + [_row_to_dict(r) for r in nxt]
 
     # ---- 维护 ----
+
+    def backup_to(self, dest_path: Union[str, Path]) -> Path:
+        """在持有锁下通过 SQLite Online Backup API 生成 WAL 一致性快照并原子替换到 ``dest_path``。"""
+        dest = Path(dest_path).expanduser()
+        src_real = os.path.realpath(str(self.db_path))
+        dest_real = os.path.realpath(str(dest))
+        forbidden_targets = {
+            os.path.normcase(src_real),
+            os.path.normcase(src_real + "-wal"),
+            os.path.normcase(src_real + "-shm"),
+        }
+        if os.path.normcase(dest_real) in forbidden_targets:
+            raise ValueError("backup destination must not be the active archive database or its WAL/SHM file")
+        for candidate in (self.db_path, Path(str(self.db_path) + "-wal"), Path(str(self.db_path) + "-shm")):
+            if dest.exists() and candidate.exists():
+                with contextlib.suppress(OSError):
+                    if os.path.samefile(dest, candidate):
+                        raise ValueError("backup destination must not alias the active archive database")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with self._connect() as src:
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            try:
+                dst = sqlite3.connect(str(tmp_path), timeout=5.0)
+                try:
+                    src.backup(dst)
+                finally:
+                    dst.close()
+                os.replace(str(tmp_path), str(dest))
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
+                raise
+        return dest
 
     def prune(
         self,

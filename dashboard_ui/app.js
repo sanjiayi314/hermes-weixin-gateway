@@ -9,6 +9,8 @@
 
   const SECTIONS = ["overview", "archive", "models", "docs", "cron", "settings", "logs"];
   const MAX_DOC_BYTES = 262144;
+  const GP_MAX_BYTES = 1500;
+  const HASH_RE = /^(?:[0-9a-fA-F]{8}|d:[0-9a-fA-F]{16})$/;
   const DOC_NAMES = { soul: "SOUL.md", memory: "MEMORY.md", user: "USER.md" };
 
   const state = {
@@ -20,7 +22,8 @@
     timers: { overview: 0, logs: 0 },
     search: { params: null, offset: 0, limit: 30, total: 0, terms: [] },
     doc: { key: "soul", mtime: null, original: "", exists: false, loaded: false },
-    settings: { tab: "trigger" },
+    gp: { gid: "", original: "", exists: false, loaded: false, maxBytes: 1500, enabled: true, available: true, items: [], reqSeq: 0, listSeq: 0 },
+    settings: { tab: "trigger", revision: null, groupAdminFull: false },
     log: { source: "gateway" },
     groupsLoaded: false,
   };
@@ -120,7 +123,7 @@
     t.className = kind === "error" ? "toast error" : "toast";
     t.hidden = false;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { t.hidden = true; }, kind === "error" ? 6000 : 3500);
+    toastTimer = setTimeout(() => { t.hidden = true; }, kind === "error" || kind === "warn" ? 6000 : 3500);
   }
 
   // ------------------------------------------------------------------
@@ -328,12 +331,17 @@
     });
     $("#logoutBtn").addEventListener("click", async () => {
       if (docDirty() && !(await confirmAction("当前文档有未保存的修改，确定要退出吗？", "退出"))) return;
+      if (gpDirty() && !(await confirmAction("当前群画像有未保存的修改，确定要退出吗？", "退出"))) return;
       try {
         await api("/api/logout", { method: "POST", body: {} });
       } catch (err) {
         if (err.status !== 401) reportError(err);
       }
       state.doc.loaded = false;
+      state.gp.loaded = false;
+      state.gp.gid = "";
+      state.gp.reqSeq += 1;   // 作废退出前仍在途的加载/保存/删除回包
+      state.gp.listSeq += 1;
       state.groupsLoaded = false;
       applyScheme(storedScheme());   // Clear-Site-Data 会清空 localStorage：主题回到跟随系统
       showLogin();
@@ -395,6 +403,109 @@
     return el("li", { className: `pill ${kind || ""}`.trim() }, el("span", { className: "pill-label", text: label }), String(value));
   }
 
+  const BACKUP_STALE_S = 48 * 3600;
+
+  // 异地备份：backup.sh 写出 {ok, ts, time, last_ok_ts, error, ...}；无文件 = 未配置
+  function backupPill(bs) {
+    if (!bs || typeof bs !== "object" || !Object.keys(bs).length) return pill("异地备份", "未配置", "");
+    const status = String(bs.status || "").toLowerCase();
+    const lastOk = Number(bs.last_ok_ts || 0);
+    const ts = Number(bs.ts || 0);
+    const when = bs.time ? String(bs.time) : (ts ? fmtTime(ts) : "");
+    if (status === "failed" || bs.ok === false) {
+      const last = lastOk ? `（上次成功 ${fmtTime(lastOk)}）` : "";
+      return pill("异地备份", `失败${last}`, "bad");
+    }
+    const refTs = lastOk || ts;
+    const stale = status === "stale" || (refTs > 0 && Date.now() / 1000 - refTs > BACKUP_STALE_S);
+    if (stale) return pill("异地备份", `已过期 · 上次 ${when || fmtTime(refTs)}`, "warn");
+    if (bs.ok === true || status === "ok") return pill("异地备份", `正常 · 上次 ${when || "—"}`, "ok");
+    return pill("异地备份", "状态未知", "warn");
+  }
+
+  // 桥接状态：来自 bridge_heartbeat.json 的扩展字段
+  function bridgeStatusPill(hbData) {
+    if (!hbData || typeof hbData !== "object") return null;
+    const parts = [];
+    const status = hbData.status === undefined || hbData.status === null ? "" : String(hbData.status);
+    if (status) parts.push(status);
+    if (hbData.poll_ms_p95 !== undefined && hbData.poll_ms_p95 !== null) parts.push(`p95 ${hbData.poll_ms_p95}ms`);
+    if (hbData.outbox_len !== undefined && hbData.outbox_len !== null) parts.push(`发件箱 ${hbData.outbox_len}`);
+    if (hbData.unaligned_count !== undefined && hbData.unaligned_count !== null) parts.push(`未对齐 ${hbData.unaligned_count}`);
+    if (hbData.atspi_errors !== undefined && hbData.atspi_errors !== null) parts.push(`AT-SPI 错误 ${hbData.atspi_errors}`);
+    if (!parts.length) return null;
+    const okStatus = ["ok", "online", "running", "healthy", "connected"].includes(status.toLowerCase());
+    const errs = Number(hbData.atspi_errors) || 0;
+    const unaligned = Number(hbData.unaligned_count) || 0;
+    const kind = !status ? "" : (okStatus ? (errs > 0 || unaligned > 0 ? "warn" : "ok") : "warn");
+    return pill("桥接状态", parts.join(" · "), kind);
+  }
+
+  function toolChips(names, off = false) {
+    const box = el("div", { className: "tool-chips" });
+    const list = Array.isArray(names) ? names : [];
+    if (!list.length) box.append(el("span", { className: "muted small", text: off ? "无" : "无（已全部禁用）" }));
+    for (const n of list) box.append(el("code", { className: off ? "tool-chip off" : "tool-chip", text: String(n) }));
+    return box;
+  }
+
+  function onOff(on) { return on ? "开" : "关"; }
+
+  function renderTelemetry(tel) {
+    const card = $("#telemetryCard");
+    const kv = $("#telemetryKv");
+    const toolsDl = $("#telemetryTools");
+    if (!tel || typeof tel !== "object") {
+      card.hidden = true;
+      return;
+    }
+    card.hidden = false;
+    $("#telemetryRev").textContent = tel.config_revision === undefined ? "" : `rev #${tel.config_revision}`;
+    if (tel.error) {
+      kvList(kv, [["状态", `遥测读取失败（${tel.error}）`]]);
+      toolsDl.replaceChildren();
+      return;
+    }
+    const caps = tel.backend_capabilities || {};
+    const mcp = caps.mcp_status || {};
+    let mcpText = "—";
+    if (mcp.state) {
+      mcpText = `${mcp.state}（${mcp.servers_configured ?? 0} 个服务）`;
+      if (mcp.error) mcpText += ` · ${mcp.error}`;
+    }
+    const gww = tel.gww || {};
+    const gwwStats = gww.stats || {};
+    const dec = tel.decider || {};
+    const decStats = dec.stats || {};
+    const img = tel.image_cache || {};
+    const gwwText = `${onOff(gww.enable)} · 已合并 ${gwwStats.merged_items ?? 0} 条 / 刷新 ${gwwStats.flushed ?? 0} 次`;
+    let decText = `${onOff(dec.enable)}${dec.shadow_mode ? "（影子）" : ""}`;
+    decText += ` · 通过 ${decStats.approved ?? 0} / 拒绝 ${decStats.rejected ?? 0} / 疲劳拦截 ${decStats.fatigue_blocked ?? 0}`;
+    let imgText = img.enabled ? (img.active ? "已启用" : `未生效（${img.status || "未知"}）`) : "已关闭";
+    if (img.active) imgText += ` · ${img.entries ?? 0} 条，命中 ${img.hits ?? 0} / 未命中 ${img.misses ?? 0}`;
+    kvList(kv, [
+      ["配置修订号", `#${tel.config_revision ?? 0}`],
+      ["MCP 状态", mcpText],
+      ["去重丢弃事件", tel.dedup_dropped ?? 0],
+      ["重启恢复事件", tel.recovered_seen ?? 0],
+      ["GWW 聚合", gwwText],
+      ["读空气决策器", decText],
+      ["图片缓存", imgText],
+      ["群画像数量", `${tel.group_profiles_count ?? 0} 个群`],
+    ]);
+
+    const tools = tel.effective_tools || {};
+    toolsDl.replaceChildren();
+    for (const [label, key] of [["私聊管理员", "private_admin"], ["群管理员", "group_admin"], ["普通群友", "group_member"]]) {
+      const t = tools[key] || {};
+      const enabled = Array.isArray(t.enabled) ? t.enabled : [];
+      const disabled = Array.isArray(t.disabled) ? t.disabled : [];
+      const cell = el("dd", {}, toolChips(enabled));
+      if (disabled.length) cell.append(el("p", { className: "muted small", text: "已禁用：" }), toolChips(disabled, true));
+      toolsDl.append(el("dt", { text: `${label}（${enabled.length} 个）` }), cell);
+    }
+  }
+
   function renderOverview(ov) {
     const gw = ov.gateway || {};
     const wd = ov.watchdog || {};
@@ -418,6 +529,9 @@
     } else {
       pills.append(pill("心跳", "无数据", ""));
     }
+    const bridgePill = bridgeStatusPill(hb.heartbeat);
+    if (bridgePill) pills.append(bridgePill);
+    pills.append(backupPill(ov.telemetry && ov.telemetry.backup_status));
     if (cron.enabled) {
       pills.append(pill("定时任务", cron.last_error ? "有错误" : `已运行 ${cron.total_jobs || 0} 个`, cron.last_error ? "warn" : "ok"));
     } else {
@@ -482,6 +596,8 @@
       const bad = /^(mismatch|error)/.test(st);
       compat.append(el("li", {}, el("span", { className: "grow mono small", text: name }), badge(st, good ? "ok" : (bad ? "bad" : ""))));
     }
+
+    renderTelemetry(ov.telemetry);
 
     $("#ovUpdated").textContent = `更新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
   }
@@ -810,7 +926,9 @@
   }
 
   async function enterDocs() {
-    if (!state.doc.loaded) await loadDoc(state.doc.key);
+    const tasks = [enterGroupProfiles()];
+    if (!state.doc.loaded) tasks.push(loadDoc(state.doc.key));
+    await Promise.all(tasks);
   }
 
   async function saveDoc() {
@@ -858,7 +976,219 @@
       }
     });
     window.addEventListener("beforeunload", (event) => {
-      if (docDirty()) event.preventDefault();
+      if (docDirty() || gpDirty()) event.preventDefault();
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // 4b. 群聊只读画像（Group Profiles）
+  // ------------------------------------------------------------------
+
+  const GP_REDACT_LABELS = { phone: "手机号", email: "邮箱", api_key: "密钥", id_card: "证件号", tags: "XML 标签" };
+
+  function gpDirty() {
+    return state.gp.loaded && $("#gpEditor").value !== state.gp.original;
+  }
+
+  function updateGpMeta() {
+    const g = state.gp;
+    const editor = $("#gpEditor");
+    const bytes = encoder.encode(editor.value).length;
+    const counter = $("#gpCounter");
+    counter.textContent = `${bytes} / ${g.maxBytes} 字节`;
+    counter.classList.toggle("gp-meta-over", bytes > g.maxBytes);
+    const status = $("#gpStatus");
+    if (!g.available) {
+      status.textContent = "画像存储不可用";
+      status.className = "badge bad";
+    } else if (!g.gid) {
+      status.textContent = "请选择群聊";
+      status.className = "badge";
+    } else if (!g.loaded) {
+      status.textContent = "加载中";
+      status.className = "badge";
+    } else if (gpDirty()) {
+      status.textContent = "有未保存的修改";
+      status.className = "badge warn";
+    } else if (!g.exists) {
+      status.textContent = "尚无画像（保存后创建）";
+      status.className = "badge";
+    } else {
+      status.textContent = "已保存";
+      status.className = "badge ok";
+    }
+    const usable = g.available && !!g.gid && g.loaded;
+    editor.disabled = !usable;
+    $("#gpReload").disabled = !g.available;
+    $("#gpDelete").disabled = !usable || !g.exists;
+    const gs = $("#gpState");
+    if (!g.available) {
+      gs.textContent = "不可用";
+      gs.className = "badge bad";
+    } else if (!g.enabled) {
+      gs.textContent = "注入已关闭（可在系统设置开启）";
+      gs.className = "badge warn";
+    } else {
+      gs.textContent = `注入已开启 · ${g.items.filter((it) => it.exists).length} 个群有画像`;
+      gs.className = "badge ok";
+    }
+  }
+
+  function gpOptionLabel(it) {
+    return `${it.group_name}（${it.exists ? `${it.bytes} 字节` : "无画像"}）`;
+  }
+
+  // 群号可能超过 2^53-1：JS Number 会丢精度，一律用后端给的 group_id_str（缺失时才退回 group_id）
+  function gpId(it) {
+    return String((it && (it.group_id_str || it.group_id)) || "");
+  }
+
+  async function loadGpList(preferGid) {
+    const g = state.gp;
+    const listSeq = (g.listSeq += 1);
+    const res = await api("/api/group-profiles");
+    if (listSeq !== g.listSeq) return String(g.gid || "");   // 已有更新的列表请求，丢弃这份过期回包
+    g.items = res.items || [];
+    g.enabled = res.enabled !== false;
+    g.available = res.available !== false;
+    g.maxBytes = Number(res.max_bytes) || GP_MAX_BYTES;
+    const sel = $("#gpSelect");
+    // 以当前选中的群为准：保存/删除/加载期间用户切群后，不能被过期的 preferGid 把选择框拽回去
+    const wanted = String(g.gid || preferGid || sel.value || "");
+    sel.replaceChildren();
+    if (!g.items.length) {
+      sel.append(el("option", { attrs: { value: "" }, text: "暂无可选群聊" }));
+    }
+    for (const it of g.items) {
+      sel.append(el("option", { attrs: { value: gpId(it) }, text: gpOptionLabel(it) }));
+    }
+    const ids = g.items.map((it) => gpId(it));
+    let pick = ids.includes(wanted) ? wanted : "";
+    if (!pick) {
+      const firstWithProfile = g.items.find((it) => it.exists);
+      pick = firstWithProfile ? gpId(firstWithProfile) : (ids[0] || "");
+    }
+    sel.value = pick;
+    sel.disabled = !g.items.length;
+    return pick;
+  }
+
+  async function loadGp(gid) {
+    const g = state.gp;
+    const seq = (g.reqSeq += 1);
+    g.gid = String(gid || "");
+    g.loaded = false;
+    updateGpMeta();
+    if (!g.gid || !g.available) {
+      $("#gpEditor").value = "";
+      updateGpMeta();
+      return;
+    }
+    const res = await api(`/api/group-profiles/${encodeURIComponent(g.gid)}`);
+    if (seq !== g.reqSeq || g.gid !== String(gid || "")) return;   // 过期回包 / 加载期间用户已切到别的群：不覆盖编辑器
+    $("#gpEditor").value = res.content || "";
+    g.original = res.content || "";
+    g.exists = !!res.exists;
+    g.maxBytes = Number(res.max_bytes) || g.maxBytes;
+    g.loaded = true;
+    updateGpMeta();
+  }
+
+  async function enterGroupProfiles() {
+    if (gpDirty()) return;   // 保留未保存的编辑
+    const pick = await loadGpList(state.gp.gid);
+    if (pick && (!state.gp.loaded || pick !== state.gp.gid)) await loadGp(pick);
+    else updateGpMeta();
+  }
+
+  async function saveGp() {
+    const g = state.gp;
+    if (!g.gid || !g.loaded) return;
+    const gid = g.gid;
+    const content = $("#gpEditor").value;
+    const seq = (g.reqSeq += 1);
+    const btn = $("#gpSave");
+    btn.disabled = true;
+    try {
+      const res = await api(`/api/group-profiles/${encodeURIComponent(gid)}`, { method: "PUT", body: { content } });
+      if (seq === g.reqSeq && g.gid === gid) {   // 保存期间用户若切了群，不把旧群内容回填到新群的编辑器
+        $("#gpEditor").value = res.content || "";   // 回填后端清洗脱敏后的最终内容
+        g.original = res.content || "";
+        g.exists = true;
+        g.loaded = true;
+      }
+      await loadGpList(gid);
+      updateGpMeta();
+      const notes = [];
+      const red = res.redacted && typeof res.redacted === "object" ? res.redacted : {};
+      const parts = Object.entries(red)
+        .filter(([, n]) => Number(n) > 0)
+        .map(([k, n]) => `${GP_REDACT_LABELS[k] || k} ${n} 处`);
+      if (parts.length) notes.push(`已自动脱敏/清理：${parts.join("、")}`);
+      if (res.truncated) notes.push(`内容超过 ${res.max_bytes} 字节，已截断为 ${res.bytes} 字节`);
+      if (notes.length) toast(`画像已保存。${notes.join("；")}。编辑器已回填最终内容。`, "warn");
+      else toast(`画像已保存（${res.bytes} / ${res.max_bytes} 字节）`);
+    } catch (err) {
+      reportError(err);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function deleteGp() {
+    const g = state.gp;
+    if (!g.gid || !g.exists) return;
+    const gid = g.gid;
+    const name = (g.items.find((it) => gpId(it) === gid) || {}).group_name || gid;
+    if (!(await confirmAction(`删除「${name}」的群聊画像？此操作不可撤销。`, "删除"))) return;
+    const seq = (g.reqSeq += 1);
+    try {
+      const res = await api(`/api/group-profiles/${encodeURIComponent(gid)}`, { method: "DELETE" });
+      if (seq === g.reqSeq && g.gid === gid) {
+        $("#gpEditor").value = "";
+        g.original = "";
+        g.exists = false;
+      }
+      await loadGpList(gid);
+      updateGpMeta();
+      toast(res.deleted ? "已删除群聊画像" : "该群本来就没有画像");
+    } catch (err) {
+      reportError(err);
+    }
+  }
+
+  function setupGroupProfiles() {
+    const sel = $("#gpSelect");
+    const editor = $("#gpEditor");
+    setupFormValidation($("#gpForm"));
+    editor.addEventListener("input", updateGpMeta);
+    sel.addEventListener("change", async () => {
+      const next = sel.value;
+      if (gpDirty() && !(await confirmAction("当前群画像有未保存的修改，切换后将丢弃。继续？", "丢弃并切换"))) {
+        sel.value = state.gp.gid;
+        return;
+      }
+      loadGp(next).catch(reportError);
+    });
+    $("#gpForm").addEventListener("submit", (event) => {
+      event.preventDefault();
+      saveGp();
+    });
+    $("#gpReload").addEventListener("click", async () => {
+      if (gpDirty() && !(await confirmAction("重新加载会丢弃未保存的修改，继续？", "重新加载"))) return;
+      try {
+        await loadGpList(state.gp.gid);
+        await loadGp($("#gpSelect").value);
+      } catch (err) {
+        reportError(err);
+      }
+    });
+    $("#gpDelete").addEventListener("click", deleteGp);
+    editor.addEventListener("keydown", (event) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        $("#gpForm").requestSubmit();
+      }
     });
   }
 
@@ -981,19 +1311,28 @@
     const badgeEl = $("#setSyncState");
     const writable = !!meta.config_writable;
     const connected = !!meta.bridge_connected;
-    if (writable && connected) {
-      badgeEl.textContent = "config.json 可写入 · 桥接在线热同步";
-      badgeEl.className = "badge ok";
-    } else if (writable) {
-      badgeEl.textContent = "config.json 可写入 · 桥接离线（重连同步）";
-      badgeEl.className = "badge warn";
-    } else if (connected) {
-      badgeEl.textContent = "仅内存生效 · 桥接在线热同步";
-      badgeEl.className = "badge warn";
-    } else {
-      badgeEl.textContent = "仅内存生效 · 桥接离线";
-      badgeEl.className = "badge";
+    if (meta.config_revision !== undefined && meta.config_revision !== null) {
+      state.settings.revision = Number(meta.config_revision);
     }
+    let text;
+    let kind = "";
+    if (writable && connected) {
+      text = "config.json 可写入 · 桥接在线热同步";
+      kind = "ok";
+    } else if (writable) {
+      text = "config.json 可写入 · 桥接离线（重连同步）";
+      kind = "warn";
+    } else if (connected) {
+      text = "仅内存生效 · 桥接在线热同步";
+      kind = "warn";
+    } else {
+      text = "仅内存生效 · 桥接离线";
+    }
+    if (state.settings.revision !== null && Number.isFinite(state.settings.revision)) {
+      text += ` · rev #${state.settings.revision}`;
+    }
+    badgeEl.textContent = text;
+    badgeEl.className = kind ? `badge ${kind}` : "badge";
   }
 
   function renderObservedHashes(hashesObj) {
@@ -1001,7 +1340,7 @@
     box.replaceChildren();
     const entries = Object.entries(hashesObj || {});
     if (!entries.length) {
-      box.append(el("span", { className: "muted small", text: "暂无观测（先在群里发一条消息）" }));
+      box.append(el("span", { className: "muted small", text: "暂无观测（先在群里发一条消息）。也可在私聊发 /trust 获取 6 位验证码，在群里发出后自动绑定 dHash。" }));
       return;
     }
     for (const [nick, hash] of entries) {
@@ -1015,6 +1354,10 @@
             const cur = parseLines(area.value).map((h) => h.toLowerCase());
             const low = String(hash || "").trim().toLowerCase();
             if (!low) return;
+            if (!HASH_RE.test(low)) {
+              toast(`头像哈希 ${low} 格式无效（应为 8 位 hex 或 d:+16 位 hex）`, "error");
+              return;
+            }
             if (!cur.includes(low)) {
               cur.push(low);
               area.value = cur.join("\n");
@@ -1052,6 +1395,25 @@
     $("#setReplyPrefix").value = s.reply_prefix || "";
     $("#setEmptyMention").value = s.empty_mention_reply || "";
 
+    const gww = s.gww || {};
+    $("#setGwwEnable").checked = !!gww.enable;
+    $("#setGwwBase").value = gww.base_wait_s ?? 1.2;
+    $("#setGwwExtend").value = gww.burst_extend_s ?? 1.0;
+    $("#setGwwMax").value = gww.max_wait_s ?? 4.5;
+    $("#setGwwMsgs").value = gww.max_messages ?? 6;
+
+    // 注意：决策器的密钥永远不会由后端下发，这里既不渲染也不收集（只能留在 config.json）
+    const dec = s.decider || {};
+    $("#setDecEnable").checked = !!dec.enable;
+    $("#setDecShadow").checked = !!dec.shadow_mode;
+    $("#setDecModel").value = dec.model || "";
+    $("#setDecUrl").value = dec.base_url || "";
+    $("#setDecTimeout").value = dec.timeout_s ?? 6;
+    $("#setDecConf").value = dec.min_confidence ?? 0.65;
+    $("#setDecFatigueWin").value = dec.fatigue_window_s ?? 300;
+    $("#setDecFatigueMax").value = dec.fatigue_max_replies ?? 3;
+    $("#setDecTopics").value = (dec.interest_topics || []).join("\n");
+
     // Tab 2: 群上下文与记忆
     $("#setGcEnable").checked = gc.enable !== false;
     $("#setGcMax").value = gc.max_messages ?? 30;
@@ -1067,12 +1429,20 @@
     $("#setGrpImgMerge").value = s.group_image_merge_s ?? 5.0;
     $("#setArchDays").value = s.group_archive_retention_days ?? 90;
     $("#setArchMax").value = s.group_archive_max_per_group ?? 50000;
+    $("#setGpEnable").checked = !(s.group_profile && s.group_profile.enable === false);
+    $("#setShareMem").checked = !!s.share_memory_in_group;
+    const ic = s.image_cache || {};
+    $("#setImgCacheEnable").checked = ic.enable !== false;
+    $("#setImgCacheTtl").value = ic.ttl_days ?? 30;
 
     // Tab 3: 白名单与权限
     $("#setAllowedGroups").value = (s.allowed_groups || []).join("\n");
     $("#setAllowedPrivate").value = (s.allowed_private_users || []).join("\n");
     $("#setAdminUsers").value = (s.admin_users || []).join("\n");
     $("#setAdminHashes").value = (s.admin_avatar_hashes || []).join("\n");
+    $("#setGroupAdminFull").checked = !!s.group_admin_full_tools;
+    state.settings.groupAdminFull = !!s.group_admin_full_tools;
+    $("#setExtraToolsets").value = (s.admin_extra_toolsets || []).join("\n");
 
     // Tab 4: 防封与限流
     const qm = String(lim.quiet_mode || "silent");
@@ -1086,6 +1456,7 @@
     $("#setGrpPerHour").value = lim.group_per_hour ?? 60;
     $("#setDailyQuota").value = lim.daily_quota ?? 400;
     $("#setBreakerCd").value = lim.breaker_cooldown_s ?? 1800;
+    $("#setWebQuota").value = s.web_search_daily_quota ?? 0;
 
     // Tab 5: 拟人节奏与安全
     $("#setDomains").value = (beh.allowed_domains || []).join("\n");
@@ -1096,6 +1467,7 @@
     $("#setLongThresh").value = beh.long_text_threshold ?? 300;
     $("#setSplitEnable").checked = beh.split_enabled !== false;
     $("#setSplitMin").value = beh.split_min_chars ?? 40;
+    $("#setSegHint").checked = !!s.seg_split_hint;
     $("#setPollInterval").value = s.poll_interval_s ?? 0.8;
     $("#setReadCps").value = beh.read_cps ?? 8.0;
     $("#setTypeCps").value = beh.type_cps ?? 4.0;
@@ -1117,7 +1489,11 @@
       api("/api/overview").catch(() => null),
     ]);
     renderFullSettings(settingsRes);
-    renderObservedHashes(ovRes && ovRes.gateway ? ovRes.gateway.observed_avatar_hashes : {});
+    // 观测哈希由 /api/overview 顶层字段 observed_avatar_hashes 提供（兼容旧版嵌套在 gateway 下的写法）
+    const observed = ovRes
+      ? (ovRes.observed_avatar_hashes || (ovRes.gateway && ovRes.gateway.observed_avatar_hashes) || {})
+      : {};
+    renderObservedHashes(observed);
     selectSettingsTab(state.settings.tab);
   }
 
@@ -1130,6 +1506,7 @@
         settings: res.settings,
         config_writable: res.config_writable,
         bridge_connected: !!res.bridge_connected,
+        config_revision: res.config_revision,
       });
       let detail = res.config_saved ? "已写入 config.json" : "已应用到网关内存";
       let kind = "info";
@@ -1232,6 +1609,30 @@
         $("#setArMin").focus();
         return;
       }
+      const gwwMsgs = Number($("#setGwwMsgs").value);
+      const fatigueMax = Number($("#setDecFatigueMax").value);
+      if (!Number.isInteger(gwwMsgs)) {
+        toast("GWW 单轮最多合并消息数必须是整数", "error");
+        $("#setGwwMsgs").focus();
+        return;
+      }
+      if (!Number.isInteger(fatigueMax)) {
+        toast("窗口内最多主动回复次数必须是整数", "error");
+        $("#setDecFatigueMax").focus();
+        return;
+      }
+      const topics = parseLines($("#setDecTopics").value);
+      if (topics.length > 20 || topics.some((t) => t.length > 40)) {
+        toast("感兴趣的话题最多 20 条，每条不超过 40 字", "error");
+        $("#setDecTopics").focus();
+        return;
+      }
+      const decUrl = $("#setDecUrl").value.trim();
+      if (decUrl && !/^https?:\/\/\S+$/i.test(decUrl)) {
+        toast("决策器接口地址必须为空或以 http(s):// 开头", "error");
+        $("#setDecUrl").focus();
+        return;
+      }
       await submitSettingsPatch(form, {
         bot_names: botNames,
         wake_prefixes: parseCommaOrLines($("#setWakePrefixes").value),
@@ -1249,6 +1650,24 @@
           ignore_url_only: $("#setArIgnoreNoise").checked,
           whitelist: parseLines($("#setArWhitelist").value),
         },
+        gww: {
+          enable: $("#setGwwEnable").checked,
+          base_wait_s: Number($("#setGwwBase").value),
+          burst_extend_s: Number($("#setGwwExtend").value),
+          max_wait_s: Number($("#setGwwMax").value),
+          max_messages: gwwMsgs,
+        },
+        decider: {
+          enable: $("#setDecEnable").checked,
+          shadow_mode: $("#setDecShadow").checked,
+          model: $("#setDecModel").value.trim(),
+          base_url: decUrl,
+          timeout_s: Number($("#setDecTimeout").value),
+          min_confidence: Number($("#setDecConf").value),
+          fatigue_window_s: Number($("#setDecFatigueWin").value),
+          fatigue_max_replies: fatigueMax,
+          interest_topics: topics,
+        },
       }, "触发与插话设置");
     });
 
@@ -1262,6 +1681,7 @@
         ["#setMaxHistory", "短期会话最大消息数"],
         ["#setArchDays", "归档保留天数"],
         ["#setArchMax", "单群最大归档条数"],
+        ["#setImgCacheTtl", "图片缓存保留天数"],
       ];
       for (const [sel, label] of ints) {
         if (!Number.isInteger(Number($(sel).value))) {
@@ -1287,6 +1707,12 @@
         group_image_merge_s: Number($("#setGrpImgMerge").value),
         group_archive_retention_days: Number($("#setArchDays").value),
         group_archive_max_per_group: Number($("#setArchMax").value),
+        share_memory_in_group: $("#setShareMem").checked,
+        group_profile: { enable: $("#setGpEnable").checked },
+        image_cache: {
+          enable: $("#setImgCacheEnable").checked,
+          ttl_days: Number($("#setImgCacheTtl").value),
+        },
       }, "上下文与记忆设置");
     });
 
@@ -1295,21 +1721,31 @@
       const form = event.currentTarget;
       const groups = parseLines($("#setAllowedGroups").value);
       const admins = parseLines($("#setAdminUsers").value);
-      const hashes = parseLines($("#setAdminHashes").value);
+      const hashes = parseLines($("#setAdminHashes").value).map((h) => h.toLowerCase());
       for (const h of hashes) {
-        if (!/^[0-9a-fA-F]{8}$/.test(h)) {
-          toast(`头像哈希 ${h} 格式无效，应为 8 位十六进制`, "error");
+        if (!HASH_RE.test(h)) {
+          toast(`头像哈希 ${h} 格式无效，应为 8 位十六进制或 d:+16 位十六进制（dHash）`, "error");
           $("#setAdminHashes").focus();
           return;
         }
       }
       if (admins.length > 0 && hashes.length === 0) {
-        toast("已配置管理员昵称时必须至少保留 1 个 8 位头像哈希（防止改名冒充）", "error");
+        toast("已配置管理员昵称时必须至少保留 1 个头像哈希（防止改名冒充），可在私聊发 /trust 自动绑定 dHash", "error");
         $("#setAdminHashes").focus();
+        return;
+      }
+      const extraToolsets = parseLines($("#setExtraToolsets").value);
+      if (extraToolsets.length > 20 || extraToolsets.some((t) => !/^[A-Za-z0-9_.-]{1,64}$/.test(t))) {
+        toast("额外工具集最多 20 个，名称只能包含字母、数字、下划线、点和连字符", "error");
+        $("#setExtraToolsets").focus();
         return;
       }
       if (groups.length === 0) {
         const ok = await confirmAction("清空「允许监听的微信群名」后，桥接将监听微信里全部打开的群聊窗口，确定继续？", "确认清空");
+        if (!ok) return;
+      }
+      if ($("#setGroupAdminFull").checked && !state.settings.groupAdminFull) {
+        const ok = await confirmAction("开启后，通过校验的群管理员在群里 @ 机器人时将获得 Shell、文件读写与跨窗发信能力，与私聊同级。确定开启？", "确认开启");
         if (!ok) return;
       }
       await submitSettingsPatch(form, {
@@ -1317,6 +1753,8 @@
         allowed_private_users: parseLines($("#setAllowedPrivate").value),
         admin_users: admins,
         admin_avatar_hashes: hashes,
+        group_admin_full_tools: $("#setGroupAdminFull").checked,
+        admin_extra_toolsets: extraToolsets,
       }, "白名单与权限设置");
     });
 
@@ -1331,7 +1769,14 @@
         toast("突发容量、每小时上限与每日配额必须是整数", "error");
         return;
       }
+      const webQuota = Number($("#setWebQuota").value);
+      if (!Number.isInteger(webQuota)) {
+        toast("每群每日联网搜索配额必须是整数", "error");
+        $("#setWebQuota").focus();
+        return;
+      }
       await submitSettingsPatch(form, {
+        web_search_daily_quota: webQuota,
         limiter: {
           quiet_mode: modeEl ? modeEl.value : "silent",
           quiet_start: $("#setQuietStart").value.trim(),
@@ -1371,6 +1816,7 @@
         return;
       }
       await submitSettingsPatch(form, {
+        seg_split_hint: $("#setSegHint").checked,
         poll_interval_s: Number($("#setPollInterval").value),
         cron_tick_interval_s: cronS,
         behavior: {
@@ -1472,6 +1918,7 @@
     setupArchive();
     setupModels();
     setupDocs();
+    setupGroupProfiles();
     setupCron();
     setupSettings();
     setupLogs();

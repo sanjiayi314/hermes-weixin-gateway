@@ -10,7 +10,10 @@ Hermes-Agent 运行时兼容补丁层
 3. ``vertex_thought_stream_split``    Vertex OpenAI 兼容流里 ``extra_content.google.thought`` 的思维链块
                                       从 ``delta.content`` 挪到 ``reasoning_content``，避免泄漏到微信回复；
 4. ``gemini_thought_signature_retry`` 原生 Gemini Interactions 流遇 400「thought signature」时
-                                      用 ``skip_thought_signature_validator`` 改写后重试一次。
+                                      用 ``skip_thought_signature_validator`` 改写后重试一次；
+5. ``daemon_pool_contextvars``        ``agent.daemon_pool.DaemonThreadPoolExecutor.submit`` 自动透传
+                                      ``contextvars.copy_context()``，避免并行工具调用在工作线程丢失
+                                      ``_CURRENT_TURN_ADMIN`` / ``_CURRENT_TURN_SOURCE``。
 
 约束：
 - ``apply_all()`` 幂等（包装函数带标记属性，重复调用绝不二次包装）且线程安全；
@@ -21,6 +24,7 @@ Hermes-Agent 运行时兼容补丁层
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import functools
 import importlib
 import inspect
@@ -39,6 +43,7 @@ PATCH_NAMES: tuple[str, ...] = (
     "vertex_fallback_base_url",
     "vertex_thought_stream_split",
     "gemini_thought_signature_retry",
+    "daemon_pool_contextvars",
 )
 
 _lock = threading.Lock()
@@ -405,6 +410,42 @@ def _patch_gemini_thought_signature_retry() -> str:
 
 
 # --------------------------------------------------------------------------
+# 5. DaemonThreadPoolExecutor 并行工具调用透传 contextvars
+# --------------------------------------------------------------------------
+
+def _patch_daemon_pool_contextvars() -> str:
+    mod = _import("agent.daemon_pool")
+    cls = getattr(mod, "DaemonThreadPoolExecutor", None)
+    if not isinstance(cls, type):
+        raise _Skip("agent.daemon_pool.DaemonThreadPoolExecutor missing")
+    orig = getattr(cls, "submit", None)
+    if orig is None:
+        raise _Mismatch("DaemonThreadPoolExecutor.submit missing")
+    if _is_patched(orig):
+        return "applied"
+    _require_sync(orig, "DaemonThreadPoolExecutor.submit")
+    sig = _signature(orig)
+    pos_params = _positional_params(orig)
+    has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+    if len(pos_params) < 2 and not has_var_pos:
+        raise _Mismatch(
+            f"DaemonThreadPoolExecutor.submit expects (self, fn, ...), got {len(pos_params)} positional params"
+        )
+
+    @functools.wraps(orig)
+    def submit(self: Any, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        ctx = contextvars.copy_context()
+
+        def _run_in_ctx() -> Any:
+            return ctx.run(fn, *args, **kwargs)
+
+        return orig(self, _run_in_ctx)
+
+    cls.submit = _mark(submit, "daemon_pool_contextvars")
+    return "applied"
+
+
+# --------------------------------------------------------------------------
 # 公共 API
 # --------------------------------------------------------------------------
 
@@ -413,7 +454,33 @@ _PATCHES: tuple[tuple[str, Callable[[], str]], ...] = (
     ("vertex_fallback_base_url", _patch_vertex_fallback_base_url),
     ("vertex_thought_stream_split", _patch_vertex_thought_stream_split),
     ("gemini_thought_signature_retry", _patch_gemini_thought_signature_retry),
+    ("daemon_pool_contextvars", _patch_daemon_pool_contextvars),
 )
+
+
+def _run_patch_unlocked(name: str, fn: Callable[[], str]) -> str:
+    try:
+        status = fn()
+    except _Skip as exc:
+        status = f"skipped: {exc}"
+    except _Mismatch as exc:
+        status = f"mismatch: {exc}"
+    except Exception as exc:
+        status = f"error: {type(exc).__name__}: {exc}"
+    if status in OK_STATES:
+        if _status.get(name) != status:
+            log.info("hermes_compat %s: %s", name, status)
+    else:
+        log.warning("hermes_compat %s: %s", name, status)
+    return status
+
+
+def patch_daemon_pool_contextvars() -> str:
+    """幂等补丁 ``DaemonThreadPoolExecutor.submit`` 以透传当前线程 ``contextvars``；从不抛异常。"""
+    with _lock:
+        status = _run_patch_unlocked("daemon_pool_contextvars", _patch_daemon_pool_contextvars)
+        _status["daemon_pool_contextvars"] = status
+        return status
 
 
 def apply_all() -> dict[str, str]:
@@ -421,20 +488,7 @@ def apply_all() -> dict[str, str]:
     with _lock:
         result: dict[str, str] = {}
         for name, fn in _PATCHES:
-            try:
-                status = fn()
-            except _Skip as exc:
-                status = f"skipped: {exc}"
-            except _Mismatch as exc:
-                status = f"mismatch: {exc}"
-            except Exception as exc:
-                status = f"error: {type(exc).__name__}: {exc}"
-            if status in OK_STATES:
-                if _status.get(name) != status:
-                    log.info("hermes_compat %s: %s", name, status)
-            else:
-                log.warning("hermes_compat %s: %s", name, status)
-            result[name] = status
+            result[name] = _run_patch_unlocked(name, fn)
         _status.clear()
         _status.update(result)
         return dict(result)

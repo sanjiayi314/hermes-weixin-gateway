@@ -16,6 +16,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Sequence
@@ -39,6 +40,9 @@ from wechat_onebot_bridge import (
 from wechat_safe_guard import _title_matches
 
 log = logging.getLogger("wechat_linux_driver")
+
+_atspi_error_lock = threading.Lock()
+_atspi_error_total = 0   # 累计被 _safe_* 吞掉的 AT-SPI 读取异常，经 driver.atspi_errors 写入桥接心跳
 
 _WECHAT_APP_KEYWORDS = ("wechat", "weixin")
 _LOCK_KEYWORDS = ("is locked", "unlock to continue", "已锁定", "请解锁")
@@ -79,10 +83,22 @@ def _x11_env(display: Optional[str] = None) -> dict:
     return env
 
 
+def _note_atspi_error() -> None:
+    global _atspi_error_total
+    with _atspi_error_lock:
+        _atspi_error_total += 1
+
+
+def atspi_error_count() -> int:
+    """进程内累计的 AT-SPI 读错次数（节点已销毁/D-Bus 异常等被 _safe_* 吞掉的异常）。"""
+    return _atspi_error_total
+
+
 def _safe_name(node: Any) -> str:
     try:
         return str(node.name or "")
     except Exception:
+        _note_atspi_error()
         return ""
 
 
@@ -90,6 +106,7 @@ def _safe_role(node: Any) -> str:
     try:
         return str(node.getRoleName() or "")
     except Exception:
+        _note_atspi_error()
         return ""
 
 
@@ -99,7 +116,10 @@ def _safe_box(node: Any, pyatspi_mod: Any = None) -> Optional[Rect]:
         coord = pyatspi_mod.DESKTOP_COORDS if pyatspi_mod is not None else 0
         ext = comp.getExtents(coord)
         return Rect(int(ext.x), int(ext.y), int(ext.x + ext.width), int(ext.y + ext.height))
+    except NotImplementedError:   # 节点本来就没有 Component 接口，不算读错
+        return None
     except Exception:
+        _note_atspi_error()
         return None
 
 
@@ -108,14 +128,18 @@ def _safe_children(node: Any, limit: Optional[int] = None) -> list:
     try:
         count = int(node.childCount)
     except Exception:
+        _note_atspi_error()
         return out
     if limit is not None:
         count = min(count, limit)
     for idx in range(count):
-        with contextlib.suppress(Exception):
+        try:
             ch = node.getChildAtIndex(idx)
-            if ch is not None:
-                out.append(ch)
+        except Exception:
+            _note_atspi_error()
+            continue
+        if ch is not None:
+            out.append(ch)
     return out
 
 
@@ -472,6 +496,11 @@ class WeChatLinuxATSPIDriver(_VisualChatDriverBase):
         self._last_read_discarded = False   # 最近一次 _read_active_frame_items 因中途切窗丢弃了读取结果
         # ui_lock 由 _VisualChatDriverBase.__init__ 设为 wechat_safe_guard._GLOBAL_RPA_LOCK，
         # _text_rpa/_file_rpa 两个 SafeRPADispatcher 也显式复用它，轮询与发送天然互斥。
+
+    @property
+    def atspi_errors(self) -> int:
+        """累计 AT-SPI 读错次数（节点失效、D-Bus 异常等），供 bridge 心跳 bridge_heartbeat.json 上报。"""
+        return atspi_error_count()
 
     @contextlib.contextmanager
     def thread_context(self):
@@ -976,7 +1005,7 @@ class WeChatLinuxATSPIDriver(_VisualChatDriverBase):
                         return frame.title
                     return ""
             except Exception:
-                pass
+                _note_atspi_error()
             if attempt == 0:
                 self._sleep(0.05)
         return ""
@@ -1154,11 +1183,12 @@ class WeChatLinuxATSPIDriver(_VisualChatDriverBase):
                 or (last_ahash and self._msg_avatar_map.get(it.text) == last_ahash)
             )
             if same_user and not it.is_own:
-                keep_ahash = it.avatar_hash or (last_ahash or "")
-                self._item_meta_cache[(hwnd, it.text)] = (False, chat_nick, keep_ahash)
+                # 认证哈希只取本次真实观测值；缺失保持 ""（绝不用旧缓存/消息映射回填，fail-closed）。
+                keep_ahash = it.avatar_hash or ""
+                self._item_meta_cache[(hwnd, it.text)] = (False, chat_nick, keep_ahash, it.avatar_dhash)
                 if it.image_b64:
                     self._last_sender_image[(hwnd, chat_nick)] = it.image_b64
-                healed.append(ChatItem(it.text, it.is_own, chat_nick, it.image_b64, keep_ahash))
+                healed.append(ChatItem(it.text, it.is_own, chat_nick, it.image_b64, keep_ahash, it.avatar_dhash))
             else:
                 healed.append(it)
         if hwnd in self._frame_cache:

@@ -290,6 +290,105 @@ class LinuxDriverUnitTest(unittest.TestCase):
         self.assertTrue(items[2].is_own)
         self.assertEqual(items[2].sender, "")
 
+    def test_read_items_exposes_avatar_dhash_and_survives_nick_healing(self):
+        phys_rect = Rect(181, 117, 1098, 784)
+        msgs = [
+            _FakeNode("list item", "10:04", (475, 195, 578, 41)),
+            _FakeNode("list item", "哪来的", (475, 236, 578, 72)),
+        ]
+        chats = [_FakeNode("list item", "demo-group\n[2]\n揚🐑: 哪来的\n14:21\n", (235, 193, 240, 65))]
+        desktop = _build_fake_weixin_desktop(messages=msgs, chats=chats, new_msg_pill=False)
+        drv = WeChatLinuxATSPIDriver(
+            ["demo-group"], desktop_factory=lambda: desktop,
+            x11_lister=lambda: [(16777233, "Weixin", phys_rect)],
+            ocr_fn=lambda crops: {h: "揭办" for h in crops},
+            xclip_fn=lambda *_a: None, xdotool_fn=lambda *_a: None, settle_s=0.0, sleep=lambda _s: None,
+        )
+        frame = drv._find_frame(16777233)
+        rows = [("other_text", frame.scale(Rect(475, 236, 1053, 308)))]
+        drv._capture_fn = lambda _r: _render_fake_linux_window_img(phys_rect, frame.msg_list_rect, rows, has_pill=False)
+        item = drv.read_items(16777233)[0]
+        self.assertEqual(item.sender, "揚🐑")                          # Chats 预览自愈后的昵称
+        self.assertRegex(item.avatar_hash, r"^[0-9a-f]{8}$")           # 旧 8 位 md5 照旧透传
+        self.assertRegex(item.avatar_dhash, r"^d:[0-9a-f]{16}$")       # 新 64 位 dHash 同样透传
+        meta = drv._item_meta_cache[(16777233, "哪来的")]
+        self.assertEqual((meta[1], meta[2], meta[3]), ("揚🐑", item.avatar_hash, item.avatar_dhash))
+
+    def test_read_items_skips_hash_for_avatar_clipped_by_list_viewport(self):
+        phys_rect = Rect(181, 117, 1098, 784)
+        msgs = [
+            _FakeNode("list item", "完整可见的一行", (475, 236, 578, 72)),
+            _FakeNode("list item", "被底边裁掉半截头像", (475, 580, 578, 72)),   # 列表底边 y=611
+        ]
+        desktop = _build_fake_weixin_desktop(messages=msgs, new_msg_pill=False)
+        drv = WeChatLinuxATSPIDriver(
+            ["demo-group"], desktop_factory=lambda: desktop,
+            x11_lister=lambda: [(16777233, "Weixin", phys_rect)],
+            ocr_fn=lambda crops: {h: "昵称" for h in crops},
+            xclip_fn=lambda *_a: None, xdotool_fn=lambda *_a: None, settle_s=0.0, sleep=lambda _s: None,
+        )
+        frame = drv._find_frame(16777233)
+        rows = [("other_text", frame.scale(Rect(475, 236, 1053, 308))),
+                ("other_text", frame.scale(Rect(475, 580, 1053, 652)))]
+        drv._capture_fn = lambda _r: _render_fake_linux_window_img(phys_rect, frame.msg_list_rect, rows, has_pill=False)
+        items = drv.read_items(16777233)
+        self.assertEqual([i.text for i in items], ["完整可见的一行", "被底边裁掉半截头像"])
+        self.assertTrue(items[0].avatar_hash and items[0].avatar_dhash.startswith("d:"))
+        self.assertEqual((items[1].avatar_hash, items[1].avatar_dhash), ("", ""))   # 被裁剪：不算哈希
+        self.assertFalse(items[1].is_own)
+
+    def test_heal_sender_never_backfills_cached_hash_into_unobserved_avatar(self):
+        phys_rect = Rect(181, 117, 1098, 784)
+        msgs = [
+            _FakeNode("list item", "10:04", (475, 195, 578, 41)),
+            _FakeNode("list item", "哪来的", (475, 236, 578, 72)),
+        ]
+        chats = [_FakeNode("list item", "demo-group\n[2]\n揚🐑: 哪来的\n14:21\n", (235, 193, 240, 65))]
+        desktop = _build_fake_weixin_desktop(messages=msgs, chats=chats, new_msg_pill=False)
+        drv = WeChatLinuxATSPIDriver(
+            ["demo-group"], desktop_factory=lambda: desktop,
+            x11_lister=lambda: [(16777233, "Weixin", phys_rect)],
+            ocr_fn=lambda crops: {}, xclip_fn=lambda *_a: None, xdotool_fn=lambda *_a: None,
+            settle_s=0.0, sleep=lambda _s: None,
+        )
+        frame = drv._find_frame(16777233)
+        # 历史上同文本在别处被完整观测过（可能是管理员）：msg_avatar_map 里留有旧哈希
+        drv._msg_avatar_map["哪来的"] = "aabbccdd"
+        items = [ChatItem("哪来的", False, "揭办", "", "", "")]      # 本次头像未观测到
+        healed = drv._heal_sender_from_chats(16777233, frame, ("k",), items)
+        self.assertEqual(healed[-1].sender, "揚🐑")                    # 昵称仍可自愈
+        self.assertEqual((healed[-1].avatar_hash, healed[-1].avatar_dhash), ("", ""))
+        meta = drv._item_meta_cache[(16777233, "哪来的")]
+        self.assertEqual((meta[2], meta[3]), ("", ""))
+
+        # 本次真实观测到的哈希则原样保留
+        obs = [ChatItem("哪来的", False, "揭办", "", "11223344", "d:" + "f" * 16)]
+        healed2 = drv._heal_sender_from_chats(16777233, frame, ("k2",), obs)
+        self.assertEqual((healed2[-1].avatar_hash, healed2[-1].avatar_dhash), ("11223344", "d:" + "f" * 16))
+
+    def test_atspi_read_errors_are_counted_for_heartbeat(self):
+        from wechat_linux_driver import _safe_box, _safe_children, _safe_name, _safe_role, atspi_error_count
+
+        before = atspi_error_count()
+        dead = _FakeNode("label", "x", (0, 0, 10, 10), dead=True)
+        self.assertEqual(_safe_name(dead), "")
+        self.assertEqual(_safe_role(dead), "")
+        self.assertIsNone(_safe_box(dead))
+        self.assertEqual(_safe_children(dead), [])
+        self.assertEqual(atspi_error_count() - before, 4)
+
+        class _NoComponent:
+            def queryComponent(self):
+                raise NotImplementedError
+
+        self.assertIsNone(_safe_box(_NoComponent()))                   # 节点本来就没有 Component：不算读错
+        self.assertEqual(atspi_error_count() - before, 4)
+
+        drv = WeChatLinuxATSPIDriver(["demo-group"], desktop_factory=lambda: dead)
+        self.assertEqual(drv.atspi_errors, atspi_error_count())
+        br = OneBotWSBridge({"bot_names": ["哈基米"]}, drv, sleep=lambda _s: None)
+        self.assertEqual(br._atspi_errors(), atspi_error_count())      # 桥接心跳上报的就是驱动累计读错数
+
     def test_scan_windows_auto_clicks_single_allowed_group_in_chats(self):
         phys_rect = Rect(181, 117, 1098, 784)
         state = {"active": "File Transfer"}
@@ -979,7 +1078,13 @@ class LinuxDriverUnitTest(unittest.TestCase):
             br.poll_once()
             with open(hb, encoding="utf-8") as f:
                 data = json.load(f)
-            self.assertEqual(data, {"ts": 1_800_000_000, "windows": 1, "logged_in": True, "connected": False})
+            legacy = {k: data[k] for k in ("ts", "windows", "logged_in", "connected")}   # watchdog.sh / Dashboard 依赖
+            self.assertEqual(legacy, {"ts": 1_800_000_000, "windows": 1, "logged_in": True, "connected": False})
+            self.assertEqual(
+                set(data) - set(legacy),
+                {"poll_ms_p95", "atspi_errors", "unaligned_count", "outbox_len", "status"},
+            )
+            self.assertEqual((data["status"], data["outbox_len"], data["unaligned_count"]), ("online", 0, 0))
             self.assertEqual(os.listdir(td), ["bridge_heartbeat.json"])   # tmp 已被 os.replace 替换
 
             # 30s 内不重复写；到期后刷新，0 个窗口 => logged_in=false
@@ -992,7 +1097,9 @@ class LinuxDriverUnitTest(unittest.TestCase):
             br.poll_once()
             with open(hb, encoding="utf-8") as f:
                 data = json.load(f)
-            self.assertEqual(data, {"ts": 1_800_000_035, "windows": 0, "logged_in": False, "connected": False})
+            self.assertEqual({k: data[k] for k in ("ts", "windows", "logged_in", "connected")},
+                             {"ts": 1_800_000_035, "windows": 0, "logged_in": False, "connected": False})
+            self.assertEqual(data["status"], "login_required")
 
             # force=True 无视间隔
             br._connected.set()

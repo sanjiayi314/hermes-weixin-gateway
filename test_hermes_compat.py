@@ -1,6 +1,9 @@
+import concurrent.futures
+import contextvars
 import dataclasses
 import logging
 import sys
+import threading
 import types
 import unittest
 from types import SimpleNamespace
@@ -16,6 +19,7 @@ _TARGETS = (
     "agent.auxiliary_client",
     "agent.auxiliary_client_registry",
     "agent.chat_completion_helpers",
+    "agent.daemon_pool",
     "plugins",
     "plugins.model_providers",
     "plugins.model_providers.google",
@@ -408,6 +412,76 @@ class HermesCompatTest(unittest.TestCase):
         with mock.patch.dict(sys.modules, _modules(**{"agent.chat_completion_helpers": _Boom("x")})):
             st = hermes_compat.apply_all()["vertex_thought_stream_split"]
         self.assertTrue(st.startswith("error: RuntimeError"), st)
+
+    def test_daemon_pool_contextvars_propagates_across_threads_and_is_idempotent(self) -> None:
+        class DaemonThreadPoolExecutor(concurrent.futures.ThreadPoolExecutor):
+            pass
+
+        dp = _mod("agent.daemon_pool", DaemonThreadPoolExecutor=DaemonThreadPoolExecutor)
+        orig_submit = DaemonThreadPoolExecutor.submit
+
+        cv_admin: contextvars.ContextVar[bool] = contextvars.ContextVar("test_cv_admin", default=False)
+        cv_src: contextvars.ContextVar[dict[str, str]] = contextvars.ContextVar("test_cv_src", default={})
+
+        with mock.patch.dict(sys.modules, _modules(**{"agent.daemon_pool": dp})):
+            st = hermes_compat.patch_daemon_pool_contextvars()
+            self.assertEqual(st, "applied")
+            patched = DaemonThreadPoolExecutor.submit
+            self.assertIs(patched.__wrapped__, orig_submit)
+            # 幂等：再次调用 patch_daemon_pool_contextvars 与 apply_all 不二次包装
+            self.assertEqual(hermes_compat.patch_daemon_pool_contextvars(), "applied")
+            self.assertEqual(hermes_compat.apply_all()["daemon_pool_contextvars"], "applied")
+            self.assertIs(DaemonThreadPoolExecutor.submit, patched)
+
+            def _read_ctx(label: str, *, fn: str = "") -> tuple[str, bool, dict[str, str], str, int]:
+                return (label, cv_admin.get(), dict(cv_src.get()), fn, threading.get_ident())
+
+            with DaemonThreadPoolExecutor(max_workers=4) as pool:
+                main_tid = threading.get_ident()
+                t1 = cv_admin.set(True)
+                s1 = cv_src.set({"chat_type": "group", "chat_id": "1001"})
+                try:
+                    # 含名为 fn 的关键字参数，确认不与 submit(self, fn, /) 冲突
+                    f_admin = pool.submit(_read_ctx, "admin", fn="kw-ok")
+                finally:
+                    cv_admin.reset(t1)
+                    cv_src.reset(s1)
+
+                t2 = cv_admin.set(False)
+                s2 = cv_src.set({"chat_type": "group", "chat_id": "2002"})
+                try:
+                    f_member = pool.submit(_read_ctx, "member", fn="kw-2")
+                finally:
+                    cv_admin.reset(t2)
+                    cv_src.reset(s2)
+
+                r_admin = f_admin.result(timeout=5)
+                r_member = f_member.result(timeout=5)
+
+            self.assertEqual(r_admin[:4], ("admin", True, {"chat_type": "group", "chat_id": "1001"}, "kw-ok"))
+            self.assertEqual(r_member[:4], ("member", False, {"chat_type": "group", "chat_id": "2002"}, "kw-2"))
+            self.assertNotEqual(r_admin[4], main_tid)
+            self.assertNotEqual(r_member[4], main_tid)
+
+    def test_daemon_pool_contextvars_skip_and_mismatch(self) -> None:
+        with mock.patch.dict(sys.modules, _modules()):
+            st = hermes_compat.patch_daemon_pool_contextvars()
+            self.assertTrue(st.startswith("skipped:"), st)
+
+        class _NoSubmit:
+            pass
+
+        with mock.patch.dict(sys.modules, _modules(**{"agent.daemon_pool": _mod("agent.daemon_pool", DaemonThreadPoolExecutor=_NoSubmit)})):
+            st = hermes_compat.patch_daemon_pool_contextvars()
+            self.assertTrue(st.startswith("mismatch:"), st)
+
+        class _BadSubmit:
+            def submit(self) -> None:
+                return None
+
+        with mock.patch.dict(sys.modules, _modules(**{"agent.daemon_pool": _mod("agent.daemon_pool", DaemonThreadPoolExecutor=_BadSubmit)})):
+            st = hermes_compat.patch_daemon_pool_contextvars()
+            self.assertTrue(st.startswith("mismatch:"), st)
 
 
 if __name__ == "__main__":
