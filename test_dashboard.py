@@ -1774,6 +1774,59 @@ class StaticAuditTest(unittest.TestCase):
         proc = subprocess.run([node, "--check", str(self.UI / "app.js")], capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    def test_ui_accessibility_skip_link_route_focus_and_tablists(self) -> None:
+        html = (self.UI / "index.html").read_text(encoding="utf-8")
+        css = (self.UI / "styles.css").read_text(encoding="utf-8")
+        js = (self.UI / "app.js").read_text(encoding="utf-8")
+
+        # 跳转主内容链接位于 #app 内 .topbar 与 #sidebar 之前，且 #main 可编程聚焦
+        app_pos = html.index('<div id="app"')
+        skip_pos = html.index('<a class="skip-link" href="#main">跳到主内容</a>')
+        topbar_pos = html.index('<header class="topbar">')
+        sidebar_pos = html.index('<nav id="sidebar"')
+        self.assertLess(app_pos, skip_pos)
+        self.assertLess(skip_pos, topbar_pos)
+        self.assertLess(topbar_pos, sidebar_pos)
+        self.assertIn('<main id="main" class="main" tabindex="-1">', html)
+        self.assertIn(".skip-link {", css)
+        self.assertIn(".skip-link:focus", css)
+
+        # 全部 7 个视图的 <h1> 均含 tabindex="-1"
+        for hid in ("h-overview", "h-archive", "h-models", "h-docs", "h-cron-sec", "h-settings", "h-logs"):
+            self.assertRegex(html, rf'<h1 id="{hid}"[^>]*\btabindex="-1"', hid)
+
+        # 3 个选项卡列表中的每个 role="tab" 均有 id 与指向现有 role="tabpanel" 的 aria-controls
+        tabpanel_ids = set(re.findall(r'<[^>]*\bid="([^"]+)"[^>]*\brole="tabpanel"', html)) | set(
+            re.findall(r'<[^>]*\brole="tabpanel"[^>]*\bid="([^"]+)"', html)
+        )
+        tab_tags = re.findall(r'<button\b[^>]*\brole="tab"[^>]*>', html)
+        self.assertEqual(len(tab_tags), 10)  # 3 doc + 5 settings + 2 log
+        for tag in tab_tags:
+            self.assertRegex(tag, r'\bid="[^"]+"', tag)
+            m = re.search(r'\baria-controls="([^"]+)"', tag)
+            self.assertIsNotNone(m, tag)
+            self.assertIn(m.group(1), tabpanel_ids, tag)
+
+        # #logTabs 与 #logView 的无障碍语义（移除通用 <pre> 上的 aria-label）
+        self.assertIn('id="ltab-gateway"', html)
+        self.assertIn('id="ltab-bridge"', html)
+        m_log = re.search(r'<pre id="logView"[^>]*>', html)
+        self.assertIsNotNone(m_log)
+        self.assertIn('role="tabpanel"', m_log.group(0))
+        self.assertIn('aria-labelledby="ltab-gateway"', m_log.group(0))
+        self.assertNotIn("aria-label=", m_log.group(0))
+
+        # 共享 initTablist 辅助函数、#main 路由保护与动态 document.title
+        self.assertIn("function initTablist(", js)
+        self.assertIn('initTablist($("#docTabs")', js)
+        self.assertIn('initTablist($("#settingsTabs")', js)
+        self.assertIn('initTablist($("#logTabs")', js)
+        self.assertIn('event.key === "Home"', js)
+        self.assertIn('event.key === "End"', js)
+        self.assertIn('addEventListener("beforematch"', js)
+        self.assertIn("document.title =", js)
+        self.assertIn('rawHash === "main"', js)
+
 
 if __name__ == "__main__":
     unittest.main()

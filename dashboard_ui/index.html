@@ -31,6 +31,7 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
 </div>
 
 <div id="app" class="shell" hidden>
+  <a class="skip-link" href="#main">跳到主内容</a>
   <header class="topbar">
     <button id="navToggle" class="btn icon-btn" type="button" aria-controls="sidebar" aria-expanded="false">菜单</button>
     <span class="topbar-brand">哈基米 Console</span>
@@ -59,12 +60,12 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
     </div>
   </nav>
 
-  <main id="main" class="main">
+  <main id="main" class="main" tabindex="-1">
 
     <!-- 1. 总览与监控 -->
     <section id="sec-overview" class="section" data-section="overview" aria-labelledby="h-overview" hidden>
       <div class="section-head">
-        <h1 id="h-overview">总览与监控</h1>
+        <h1 id="h-overview" tabindex="-1">总览与监控</h1>
         <div class="head-actions">
           <span id="ovUpdated" class="muted small num"></span>
           <button id="ovRefresh" class="btn" type="button">刷新</button>
@@ -130,7 +131,7 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
 
     <!-- 2. 群聊记录搜索 -->
     <section id="sec-archive" class="section" data-section="archive" aria-labelledby="h-archive" hidden>
-      <div class="section-head"><h1 id="h-archive">群聊记录搜索</h1></div>
+      <div class="section-head"><h1 id="h-archive" tabindex="-1">群聊记录搜索</h1></div>
       <form id="searchForm" class="card form-grid">
         <label class="field"><span>群聊</span><select id="sGroup" name="group_id"><option value="">全部群聊</option></select></label>
         <label class="field"><span>关键词</span><input id="sQuery" name="query" type="search" maxlength="200" placeholder="空格分隔多个词"></label>
@@ -161,7 +162,7 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
 
     <!-- 3. 模型与预设 -->
     <section id="sec-models" class="section" data-section="models" aria-labelledby="h-models" hidden>
-      <div class="section-head"><h1 id="h-models">模型与预设</h1></div>
+      <div class="section-head"><h1 id="h-models" tabindex="-1">模型与预设</h1></div>
       <div class="grid-2">
         <div class="card">
           <h2>当前默认模型</h2>
@@ -199,7 +200,7 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
 
     <!-- 4. 记忆与人设 -->
     <section id="sec-docs" class="section" data-section="docs" aria-labelledby="h-docs" hidden>
-      <div class="section-head"><h1 id="h-docs">记忆与人设</h1></div>
+      <div class="section-head"><h1 id="h-docs" tabindex="-1">记忆与人设</h1></div>
       <div class="card">
         <div id="docTabs" class="tabs" role="tablist" aria-label="文档">
           <button id="tab-soul" role="tab" type="button" data-doc="soul" aria-selected="true" aria-controls="docPanel">SOUL.md</button>
@@ -251,7 +252,7 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
     <!-- 5. 定时任务 -->
     <section id="sec-cron" class="section" data-section="cron" aria-labelledby="h-cron-sec" hidden>
       <div class="section-head">
-        <h1 id="h-cron-sec">定时任务</h1>
+        <h1 id="h-cron-sec" tabindex="-1">定时任务</h1>
         <div class="head-actions">
           <a class="btn" href="#settings">前往系统设置</a>
           <button id="cronTick" class="btn primary" type="button">立即巡检</button>
@@ -283,7 +284,7 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
     <!-- 6. 系统设置（AstrBot 风格全量可配置中心） -->
     <section id="sec-settings" class="section" data-section="settings" aria-labelledby="h-settings" hidden>
       <div class="section-head">
-        <h1 id="h-settings">系统设置</h1>
+        <h1 id="h-settings" tabindex="-1">系统设置</h1>
         <div class="head-actions">
           <span id="setSyncState" class="badge"></span>
           <button id="setReload" class="btn" type="button">重新加载</button>
@@ -292,11 +293,11 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
 
       <div class="card settings-shell">
         <div id="settingsTabs" class="tabs tabs-scroll" role="tablist" aria-label="设置分类">
-          <button id="stab-trigger" role="tab" type="button" data-stab="trigger" aria-selected="true">触发与插话</button>
-          <button id="stab-context" role="tab" type="button" data-stab="context" aria-selected="false" tabindex="-1">群上下文与记忆</button>
-          <button id="stab-access" role="tab" type="button" data-stab="access" aria-selected="false" tabindex="-1">白名单与权限</button>
-          <button id="stab-limiter" role="tab" type="button" data-stab="limiter" aria-selected="false" tabindex="-1">防封与限流</button>
-          <button id="stab-behavior" role="tab" type="button" data-stab="behavior" aria-selected="false" tabindex="-1">拟人节奏与安全</button>
+          <button id="stab-trigger" role="tab" type="button" data-stab="trigger" aria-selected="true" aria-controls="spanel-trigger">触发与插话</button>
+          <button id="stab-context" role="tab" type="button" data-stab="context" aria-selected="false" aria-controls="spanel-context" tabindex="-1">群上下文与记忆</button>
+          <button id="stab-access" role="tab" type="button" data-stab="access" aria-selected="false" aria-controls="spanel-access" tabindex="-1">白名单与权限</button>
+          <button id="stab-limiter" role="tab" type="button" data-stab="limiter" aria-selected="false" aria-controls="spanel-limiter" tabindex="-1">防封与限流</button>
+          <button id="stab-behavior" role="tab" type="button" data-stab="behavior" aria-selected="false" aria-controls="spanel-behavior" tabindex="-1">拟人节奏与安全</button>
         </div>
 
         <!-- Tab 1: 触发与插话 -->
@@ -700,12 +701,12 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
 
     <!-- 7. 运行日志 -->
     <section id="sec-logs" class="section" data-section="logs" aria-labelledby="h-logs" hidden>
-      <div class="section-head"><h1 id="h-logs">运行日志</h1></div>
+      <div class="section-head"><h1 id="h-logs" tabindex="-1">运行日志</h1></div>
       <div class="card">
         <div class="toolbar">
           <div id="logTabs" class="tabs" role="tablist" aria-label="日志来源">
-            <button role="tab" type="button" data-log="gateway" aria-selected="true">Gateway</button>
-            <button role="tab" type="button" data-log="bridge" aria-selected="false" tabindex="-1">Bridge</button>
+            <button id="ltab-gateway" role="tab" type="button" data-log="gateway" aria-selected="true" aria-controls="logView">Gateway</button>
+            <button id="ltab-bridge" role="tab" type="button" data-log="bridge" aria-selected="false" aria-controls="logView" tabindex="-1">Bridge</button>
           </div>
           <label class="field inline"><span>行数</span>
             <select id="logLines" name="lines"><option>100</option><option selected>150</option><option>300</option><option>500</option></select>
@@ -715,7 +716,7 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
           <button id="logCopy" class="btn" type="button">复制</button>
         </div>
         <p id="logMeta" class="muted small"></p>
-        <pre id="logView" class="logview" tabindex="0" aria-label="日志内容"></pre>
+        <pre id="logView" class="logview" role="tabpanel" aria-labelledby="ltab-gateway" tabindex="0"></pre>
       </div>
     </section>
   </main>
