@@ -1694,6 +1694,37 @@ class StaticAuditTest(unittest.TestCase):
         self.assertIn('&:has(> head > meta[name="color-scheme"][content="dark"]) { color-scheme: dark; }', css)
         self.assertIn("dialog::backdrop {", css)
 
+    def test_ui_semantic_contrast_tokens(self) -> None:
+        css = (self.UI / "styles.css").read_text(encoding="utf-8")
+        self.assertIn("--danger: light-dark(#dc2626, #f87171);", css)
+        self.assertIn("--danger-bg: light-dark(#b91c1c, #991b1b);", css)
+        self.assertIn("--on-danger: #ffffff;", css)
+        self.assertIn("--border: light-dark(#d5dde6, #263244);", css)
+        self.assertIn("--border-control: light-dark(#64748b, #7c8ea6);", css)
+        self.assertIn(".toast.error { background: var(--danger-bg); color: var(--on-danger); }", css)
+        self.assertIn(
+            "input:focus-visible, select:focus-visible, textarea:focus-visible "
+            "{ outline: 2px solid var(--focus); outline-offset: 2px; border-color: var(--accent-strong); }",
+            css,
+        )
+        # Interactive controls use --border-control
+        for pattern in (
+            r"\.btn\s*\{[^}]*border:\s*1px solid var\(--border-control\)",
+            r"input,\s*select,\s*textarea\s*\{[^}]*border:\s*1px solid var\(--border-control\)",
+            r"\.disclosure\s*\{[^}]*border:\s*1px solid var\(--border-control\)",
+        ):
+            self.assertRegex(css, pattern)
+        # Structural containers retain --border
+        for pattern in (
+            r"\.card\s*\{[^}]*border:\s*1px solid var\(--border\)",
+            r"\.sidebar\s*\{[^}]*border-inline-end:\s*1px solid var\(--border\)",
+            r"\.masthead\s*\{[^}]*border-block-end:\s*1px solid var\(--border\)",
+            r"\.table-wrapper\s*\{[^}]*border:\s*1px solid var\(--border\)",
+            r"\.rtable th,\s*\.rtable td\s*\{[^}]*border-block-end:\s*1px solid var\(--border\)",
+            r"\.dialog\s*\{[^}]*border:\s*1px solid var\(--border\)",
+        ):
+            self.assertRegex(css, pattern)
+
     def test_ui_has_no_inline_handlers_and_scripts_use_csp_nonce(self) -> None:
         html = (self.UI / "index.html").read_text(encoding="utf-8")
         js = (self.UI / "app.js").read_text(encoding="utf-8")
