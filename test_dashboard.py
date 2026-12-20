@@ -1774,6 +1774,33 @@ class StaticAuditTest(unittest.TestCase):
         proc = subprocess.run([node, "--check", str(self.UI / "app.js")], capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    def test_ui_a11y_inline_errors_and_dual_live_regions(self) -> None:
+        html = (self.UI / "index.html").read_text(encoding="utf-8")
+        css = (self.UI / "styles.css").read_text(encoding="utf-8")
+        js = (self.UI / "app.js").read_text(encoding="utf-8")
+        # #password 与 #loginError 通过 aria-describedby 关联
+        pw_tag = re.search(r'<input\b[^>]*id="password"[^>]*>', html)
+        self.assertIsNotNone(pw_tag)
+        self.assertIn('aria-describedby="loginError"', pw_tag.group(0))
+        # #gpEditor 与 #gpCounter 通过 aria-describedby 关联
+        gp_tag = re.search(r'<textarea\b[^>]*id="gpEditor"[^>]*>', html)
+        self.assertIsNotNone(gp_tag)
+        self.assertIn('aria-describedby="gpCounter"', gp_tag.group(0))
+        # #toast 不携带实时区域属性，常驻双 .sr-only 实时区域存在
+        toast_tag = re.search(r'<div\b[^>]*id="toast"[^>]*>', html)
+        self.assertIsNotNone(toast_tag)
+        self.assertNotIn("role=", toast_tag.group(0))
+        self.assertNotIn("aria-live=", toast_tag.group(0))
+        self.assertIn('<div id="liveStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>', html)
+        self.assertIn('<div id="liveAlert" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>', html)
+        # CSS 支持 [aria-invalid="true"] 与 .field-error
+        self.assertIn('[aria-invalid="true"]', css)
+        self.assertIn(".field-error", css)
+        # JS 包含共享内联错误辅助与双实时区域播报
+        for sym in ("function setFieldError(", "function clearFieldError(", "function clearFormErrors(", "function announceLive("):
+            self.assertIn(sym, js, sym)
+        self.assertIn("已超上限，保存时将截断", js)
+
 
 if __name__ == "__main__":
     unittest.main()
