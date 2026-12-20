@@ -36,6 +36,8 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
     <span class="topbar-brand">哈基米 Console</span>
   </header>
 
+  <div id="navBackdrop" class="nav-backdrop" aria-hidden="true" hidden></div>
+
   <nav id="sidebar" class="sidebar" aria-label="主导航">
     <div class="masthead">
       <span class="brand-mark" aria-hidden="true">哈</span>
@@ -43,6 +45,7 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
         <p class="brand-name">哈基米 Console</p>
         <p id="brandSub" class="muted small">WeChat Agent Gateway</p>
       </div>
+      <button id="navClose" class="btn small nav-close" type="button" aria-label="关闭导航菜单">关闭</button>
     </div>
     <ul class="nav-list">
       <li><a href="#overview" data-nav="overview">总览与监控</a></li>
@@ -59,12 +62,12 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
     </div>
   </nav>
 
-  <main id="main" class="main">
+  <main id="main" class="main" tabindex="-1">
 
     <!-- 1. 总览与监控 -->
     <section id="sec-overview" class="section" data-section="overview" aria-labelledby="h-overview" hidden>
       <div class="section-head">
-        <h1 id="h-overview">总览与监控</h1>
+        <h1 id="h-overview" tabindex="-1">总览与监控</h1>
         <div class="head-actions">
           <span id="ovUpdated" class="muted small num"></span>
           <button id="ovRefresh" class="btn" type="button">刷新</button>
@@ -130,7 +133,7 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
 
     <!-- 2. 群聊记录搜索 -->
     <section id="sec-archive" class="section" data-section="archive" aria-labelledby="h-archive" hidden>
-      <div class="section-head"><h1 id="h-archive">群聊记录搜索</h1></div>
+      <div class="section-head"><h1 id="h-archive" tabindex="-1">群聊记录搜索</h1></div>
       <form id="searchForm" class="card form-grid">
         <label class="field"><span>群聊</span><select id="sGroup" name="group_id"><option value="">全部群聊</option></select></label>
         <label class="field"><span>关键词</span><input id="sQuery" name="query" type="search" maxlength="200" placeholder="空格分隔多个词"></label>
@@ -161,7 +164,7 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
 
     <!-- 3. 模型与预设 -->
     <section id="sec-models" class="section" data-section="models" aria-labelledby="h-models" hidden>
-      <div class="section-head"><h1 id="h-models">模型与预设</h1></div>
+      <div class="section-head"><h1 id="h-models" tabindex="-1">模型与预设</h1></div>
       <div class="grid-2">
         <div class="card">
           <h2>当前默认模型</h2>
@@ -199,7 +202,7 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
 
     <!-- 4. 记忆与人设 -->
     <section id="sec-docs" class="section" data-section="docs" aria-labelledby="h-docs" hidden>
-      <div class="section-head"><h1 id="h-docs">记忆与人设</h1></div>
+      <div class="section-head"><h1 id="h-docs" tabindex="-1">记忆与人设</h1></div>
       <div class="card">
         <div id="docTabs" class="tabs" role="tablist" aria-label="文档">
           <button id="tab-soul" role="tab" type="button" data-doc="soul" aria-selected="true" aria-controls="docPanel">SOUL.md</button>
@@ -251,7 +254,7 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
     <!-- 5. 定时任务 -->
     <section id="sec-cron" class="section" data-section="cron" aria-labelledby="h-cron-sec" hidden>
       <div class="section-head">
-        <h1 id="h-cron-sec">定时任务</h1>
+        <h1 id="h-cron-sec" tabindex="-1">定时任务</h1>
         <div class="head-actions">
           <a class="btn" href="#settings">前往系统设置</a>
           <button id="cronTick" class="btn primary" type="button">立即巡检</button>
@@ -283,7 +286,7 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
     <!-- 6. 系统设置（AstrBot 风格全量可配置中心） -->
     <section id="sec-settings" class="section" data-section="settings" aria-labelledby="h-settings" hidden>
       <div class="section-head">
-        <h1 id="h-settings">系统设置</h1>
+        <h1 id="h-settings" tabindex="-1">系统设置</h1>
         <div class="head-actions">
           <span id="setSyncState" class="badge"></span>
           <button id="setReload" class="btn" type="button">重新加载</button>
@@ -700,7 +703,7 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
 
     <!-- 7. 运行日志 -->
     <section id="sec-logs" class="section" data-section="logs" aria-labelledby="h-logs" hidden>
-      <div class="section-head"><h1 id="h-logs">运行日志</h1></div>
+      <div class="section-head"><h1 id="h-logs" tabindex="-1">运行日志</h1></div>
       <div class="card">
         <div class="toolbar">
           <div id="logTabs" class="tabs" role="tablist" aria-label="日志来源">
