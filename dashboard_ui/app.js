@@ -24,7 +24,7 @@
     timers: { overview: 0, logs: 0 },
     search: { params: null, offset: 0, limit: 30, total: 0, terms: [] },
     doc: { key: "soul", mtime: null, original: "", exists: false, loaded: false },
-    gp: { gid: "", original: "", exists: false, loaded: false, maxBytes: 1500, enabled: true, available: true, items: [], reqSeq: 0, listSeq: 0 },
+    gp: { gid: "", original: "", exists: false, loaded: false, maxBytes: 1500, enabled: true, available: true, items: [], reqSeq: 0, listSeq: 0, overLimit: false },
     settings: { tab: "trigger", revision: null, groupAdminFull: false },
     log: { source: "gateway" },
     groupsLoaded: false,
@@ -118,14 +118,126 @@
     return `${v} B`;
   }
 
+  const liveRaf = { status: 0, alert: 0 };
+  function announceLive(msg, region = "status") {
+    const key = region === "alert" ? "alert" : "status";
+    const node = $(key === "alert" ? "#liveAlert" : "#liveStatus");
+    if (!node) return;
+    if (liveRaf[key]) {
+      cancelAnimationFrame(liveRaf[key]);
+      liveRaf[key] = 0;
+    }
+    node.textContent = "";
+    const text = String(msg);
+    liveRaf[key] = requestAnimationFrame(() => {
+      liveRaf[key] = 0;
+      node.textContent = text;
+    });
+  }
+
   let toastTimer = 0;
   function toast(msg, kind = "info") {
+    const text = String(msg);
     const t = $("#toast");
-    t.textContent = String(msg);
+    t.textContent = text;
     t.className = kind === "error" ? "toast error" : "toast";
     t.hidden = false;
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => { t.hidden = true; }, kind === "error" || kind === "warn" ? 6000 : 3500);
+    announceLive(text, kind === "error" ? "alert" : "status");
+  }
+
+  // ------------------------------------------------------------------
+  // 共享内联字段错误辅助（WCAG 3.3.1 / 3.3.3 / 4.1.2）
+  // ------------------------------------------------------------------
+
+  const fieldErrorBound = new WeakSet();
+  const fieldErrorValues = new WeakMap();
+
+  function addDescribedBy(field, id) {
+    if (!field || !id) return;
+    const tokens = (field.getAttribute("aria-describedby") || "").split(/\s+/).filter(Boolean);
+    if (!tokens.includes(id)) {
+      tokens.push(id);
+      field.setAttribute("aria-describedby", tokens.join(" "));
+    }
+  }
+
+  function removeDescribedBy(field, id) {
+    if (!field || !id) return;
+    const tokens = (field.getAttribute("aria-describedby") || "").split(/\s+/).filter(Boolean).filter((t) => t !== id);
+    if (tokens.length) field.setAttribute("aria-describedby", tokens.join(" "));
+    else field.removeAttribute("aria-describedby");
+  }
+
+  function fieldErrorId(field) {
+    return field && field.id ? `${field.id}-error` : "";
+  }
+
+  function clearFieldErrorOnChange(field) {
+    if (!field) return;
+    if (fieldErrorValues.has(field) && fieldErrorValues.get(field) === field.value) return;
+    clearFieldError(field);
+  }
+
+  function bindFieldErrorClear(field) {
+    if (!field || fieldErrorBound.has(field)) return;
+    fieldErrorBound.add(field);
+    field.addEventListener("input", () => clearFieldError(field));
+    field.addEventListener("change", () => clearFieldErrorOnChange(field));
+  }
+
+  function setFieldError(field, message) {
+    if (!field) return null;
+    const errId = fieldErrorId(field);
+    const text = String(message);
+    let errEl = errId ? document.getElementById(errId) : null;
+    if (!errEl) {
+      errEl = el("p", { className: "field-error", attrs: errId ? { id: errId } : undefined, text });
+      field.after(errEl);
+    } else {
+      errEl.textContent = text;
+    }
+    const details = field.closest("details");
+    if (details && !details.open) details.open = true;
+    field.setAttribute("aria-invalid", "true");
+    if (errId) addDescribedBy(field, errId);
+    fieldErrorValues.set(field, field.value);
+    bindFieldErrorClear(field);
+    return errEl;
+  }
+
+  function clearFieldError(field) {
+    if (!field) return;
+    fieldErrorValues.delete(field);
+    const errId = fieldErrorId(field);
+    if (errId) {
+      const errEl = document.getElementById(errId);
+      if (errEl) errEl.remove();
+      removeDescribedBy(field, errId);
+    }
+    field.setAttribute("aria-invalid", "false");
+  }
+
+  function clearFormErrors(form) {
+    if (!form) return;
+    for (const f of form.querySelectorAll("input, select, textarea")) clearFieldError(f);
+    for (const errEl of form.querySelectorAll(".field-error")) errEl.remove();
+  }
+
+  function focusField(field) {
+    if (!field) return;
+    const details = field.closest("details");
+    if (details && !details.open) details.open = true;
+    field.focus();
+    if (document.activeElement !== field && details) {
+      requestAnimationFrame(() => {
+        field.focus();
+        if (document.activeElement !== field) {
+          requestAnimationFrame(() => field.focus());
+        }
+      });
+    }
   }
 
   // ------------------------------------------------------------------
@@ -285,6 +397,7 @@
     $("#loginError").textContent = message;
     const pw = $("#password");
     pw.value = "";
+    pw.setAttribute("aria-invalid", "false");
     pw.focus();
   }
 
@@ -317,19 +430,27 @@
   }
 
   function setupAuth() {
+    const pwInput = $("#password");
+    pwInput.addEventListener("input", () => {
+      pwInput.setAttribute("aria-invalid", "false");
+      $("#loginError").textContent = "";
+    });
     $("#loginForm").addEventListener("submit", async (event) => {
       event.preventDefault();
       const pw = $("#password");
       const btn = $("#loginSubmit");
       $("#loginError").textContent = "";
+      pw.setAttribute("aria-invalid", "false");
       btn.disabled = true;
       try {
         const res = await api("/api/login", { method: "POST", body: { password: pw.value } });
         state.csrf = res.csrf_token || "";
         pw.value = "";
+        pw.setAttribute("aria-invalid", "false");
         await checkAuth();
       } catch (err) {
         $("#loginError").textContent = err.message;
+        pw.setAttribute("aria-invalid", "true");
         pw.select();
       } finally {
         btn.disabled = false;
@@ -1085,12 +1206,20 @@
   }
 
   function setupModels() {
-    $("#modelForm").addEventListener("submit", async (event) => {
+    const form = $("#modelForm");
+    setupFormValidation(form);
+    $("#mEffort").addEventListener("change", () => {
+      if ($("#mEffort").value) clearFieldError($("#mModel"));
+    });
+    form.addEventListener("submit", async (event) => {
       event.preventDefault();
-      const model = $("#mModel").value.trim();
+      clearFormErrors(form);
+      const mModel = $("#mModel");
+      const model = mModel.value.trim();
       const effort = $("#mEffort").value;
       if (!model && !effort) {
-        toast("请填写模型或选择思考强度", "error");
+        setFieldError(mModel, "请填写目标模型名（如 hydrogen 或 google/gemini-2.5-pro），或在下方选择一个思考强度。");
+        mModel.focus();
         return;
       }
       const body = {};
@@ -1099,7 +1228,7 @@
       try {
         const res = await api("/api/model", { method: "POST", body });
         renderModel(res.model);
-        $("#mModel").value = "";
+        mModel.value = "";
         $("#mEffort").value = "";
         toast(`已切换为 ${res.model.provider} / ${res.model.model} [${res.model.reasoning_effort}]`);
       } catch (err) {
@@ -1224,9 +1353,16 @@
     const g = state.gp;
     const editor = $("#gpEditor");
     const bytes = encoder.encode(editor.value).length;
+    const over = bytes > g.maxBytes;
     const counter = $("#gpCounter");
-    counter.textContent = `${bytes} / ${g.maxBytes} 字节`;
-    counter.classList.toggle("gp-meta-over", bytes > g.maxBytes);
+    counter.textContent = over
+      ? `${bytes} / ${g.maxBytes} 字节（已超上限，保存时将截断）`
+      : `${bytes} / ${g.maxBytes} 字节`;
+    counter.classList.toggle("gp-meta-over", over);
+    if (over && !g.overLimit) {
+      announceLive(`群画像内容已超出 ${g.maxBytes} 字节上限（当前 ${bytes} 字节），保存时将自动截断`, "status");
+    }
+    g.overLimit = over;
     const status = $("#gpStatus");
     if (!g.available) {
       status.textContent = "画像存储不可用";
@@ -1308,6 +1444,7 @@
     const seq = (g.reqSeq += 1);
     g.gid = String(gid || "");
     g.loaded = false;
+    g.overLimit = false;
     updateGpMeta();
     if (!g.gid || !g.available) {
       $("#gpEditor").value = "";
@@ -1700,6 +1837,7 @@
     if (Array.isArray(s.bot_names) && s.bot_names.length) {
       $("#brandSub").textContent = `${s.bot_names.join(" / ")} · WeChat Agent`;
     }
+    for (const f of $$("#sec-settings form")) clearFormErrors(f);
   }
 
   async function enterSettings() {
@@ -1752,10 +1890,12 @@
     const supportsUserInvalid = typeof CSS !== "undefined" && CSS.supports && CSS.supports("selector(:user-invalid)");
     const syncField = (field) => {
       if (!field || !field.matches || !field.matches("input, select, textarea")) return;
-      const invalid = supportsUserInvalid
+      const errId = fieldErrorId(field);
+      const hasCustomError = Boolean(errId && document.getElementById(errId));
+      const nativeInvalid = supportsUserInvalid
         ? field.matches(":user-invalid")
         : field.classList.contains("user-invalid-fallback");
-      field.setAttribute("aria-invalid", invalid ? "true" : "false");
+      field.setAttribute("aria-invalid", (hasCustomError || nativeInvalid) ? "true" : "false");
     };
     for (const f of root.querySelectorAll("input, select, textarea")) f.setAttribute("aria-invalid", "false");
     root.addEventListener("blur", (e) => {
@@ -1767,12 +1907,14 @@
     root.addEventListener("change", (e) => {
       const t = e.target;
       if (!t || !t.matches || !t.matches("input, select, textarea")) return;
+      clearFieldErrorOnChange(t);
       if (!supportsUserInvalid) t.classList.toggle("user-invalid-fallback", !t.validity.valid);
       syncField(t);
     }, true);
     root.addEventListener("input", (e) => {
       const t = e.target;
       if (!t || !t.matches || !t.matches("input, select, textarea")) return;
+      clearFieldError(t);
       if (!supportsUserInvalid && t.validity.valid) t.classList.remove("user-invalid-fallback");
       syncField(t);
     });
@@ -1803,40 +1945,38 @@
     $("#formTrigger").addEventListener("submit", async (event) => {
       event.preventDefault();
       const form = event.currentTarget;
+      clearFormErrors(form);
+      let firstInvalid = null;
+      const fail = (field, msg) => {
+        setFieldError(field, msg);
+        if (!firstInvalid) firstInvalid = field;
+      };
       const botNames = parseLines($("#setBotNames").value);
       if (!botNames.length) {
-        toast("机器人昵称不能为空", "error");
-        $("#setBotNames").focus();
-        return;
+        fail($("#setBotNames"), "请至少填写 1 个机器人昵称或 @ 触发名（每行一个）。");
       }
       const minMsgs = Number($("#setArMin").value);
       if (!Number.isInteger(minMsgs)) {
-        toast("最少间隔新消息数必须是整数", "error");
-        $("#setArMin").focus();
-        return;
+        fail($("#setArMin"), "最少间隔新消息数必须是 0 到 500 之间的整数，请去掉小数部分。");
       }
       const gwwMsgs = Number($("#setGwwMsgs").value);
-      const fatigueMax = Number($("#setDecFatigueMax").value);
       if (!Number.isInteger(gwwMsgs)) {
-        toast("GWW 单轮最多合并消息数必须是整数", "error");
-        $("#setGwwMsgs").focus();
-        return;
+        fail($("#setGwwMsgs"), "单轮最多合并消息数必须是 1 到 50 之间的整数，请去掉小数部分。");
       }
+      const fatigueMax = Number($("#setDecFatigueMax").value);
       if (!Number.isInteger(fatigueMax)) {
-        toast("窗口内最多主动回复次数必须是整数", "error");
-        $("#setDecFatigueMax").focus();
-        return;
+        fail($("#setDecFatigueMax"), "窗口内最多主动回复次数必须是 0 到 1000 之间的整数，请去掉小数部分。");
       }
       const topics = parseLines($("#setDecTopics").value);
       if (topics.length > 20 || topics.some((t) => t.length > 40)) {
-        toast("感兴趣的话题最多 20 条，每条不超过 40 字", "error");
-        $("#setDecTopics").focus();
-        return;
+        fail($("#setDecTopics"), "感兴趣的话题最多 20 条，每条不超过 40 字（每行一条），请删减或缩短超限条目。");
       }
       const decUrl = $("#setDecUrl").value.trim();
       if (decUrl && !/^https?:\/\/\S+$/i.test(decUrl)) {
-        toast("决策器接口地址必须为空或以 http(s):// 开头", "error");
-        $("#setDecUrl").focus();
+        fail($("#setDecUrl"), "决策器接口地址请留空，或填写以 http:// / https:// 开头的完整地址（如 https://api.example.com/v1）。");
+      }
+      if (firstInvalid) {
+        focusField(firstInvalid);
         return;
       }
       await submitSettingsPatch(form, {
@@ -1880,21 +2020,27 @@
     $("#formContext").addEventListener("submit", async (event) => {
       event.preventDefault();
       const form = event.currentTarget;
+      clearFormErrors(form);
       const ints = [
-        ["#setGcMax", "单轮最多注入条数"],
-        ["#setGcAlways", "保底连续窗口条数"],
-        ["#setGcMaxAge", "近期上下文最大时效"],
-        ["#setMaxHistory", "短期会话最大消息数"],
-        ["#setArchDays", "归档保留天数"],
-        ["#setArchMax", "单群最大归档条数"],
-        ["#setImgCacheTtl", "图片缓存保留天数"],
+        ["#setGcMax", "单轮最多注入条数", "0 - 100"],
+        ["#setGcAlways", "保底近期连续窗口条数", "0 - 50"],
+        ["#setGcMaxAge", "近期上下文最大时效", "0 - 10080"],
+        ["#setMaxHistory", "短期会话最大消息数", "2 - 200"],
+        ["#setArchDays", "SQLite 归档保留天数", "0 - 3650"],
+        ["#setArchMax", "单群最大归档条数", "0 - 500000"],
+        ["#setImgCacheTtl", "图片缓存保留天数", "0 - 3650"],
       ];
-      for (const [sel, label] of ints) {
-        if (!Number.isInteger(Number($(sel).value))) {
-          toast(`${label}必须是整数`, "error");
-          $(sel).focus();
-          return;
+      let firstInvalid = null;
+      for (const [sel, label, range] of ints) {
+        const field = $(sel);
+        if (!Number.isInteger(Number(field.value))) {
+          setFieldError(field, `${label}必须是 ${range} 之间的整数，请去掉小数部分。`);
+          if (!firstInvalid) firstInvalid = field;
         }
+      }
+      if (firstInvalid) {
+        focusField(firstInvalid);
+        return;
       }
       await submitSettingsPatch(form, {
         group_context: {
@@ -1925,25 +2071,29 @@
     $("#formAccess").addEventListener("submit", async (event) => {
       event.preventDefault();
       const form = event.currentTarget;
+      clearFormErrors(form);
+      let firstInvalid = null;
+      const fail = (field, msg) => {
+        setFieldError(field, msg);
+        if (!firstInvalid) firstInvalid = field;
+      };
       const groups = parseLines($("#setAllowedGroups").value);
       const admins = parseLines($("#setAdminUsers").value);
-      const hashes = parseLines($("#setAdminHashes").value).map((h) => h.toLowerCase());
-      for (const h of hashes) {
-        if (!HASH_RE.test(h)) {
-          toast(`头像哈希 ${h} 格式无效，应为 8 位十六进制或 d:+16 位十六进制（dHash）`, "error");
-          $("#setAdminHashes").focus();
-          return;
-        }
+      const hashesField = $("#setAdminHashes");
+      const hashes = parseLines(hashesField.value).map((h) => h.toLowerCase());
+      const badHash = hashes.find((h) => !HASH_RE.test(h));
+      if (badHash) {
+        fail(hashesField, `头像哈希「${badHash}」格式无效，请输入 8 位十六进制（如 a1b2c3d4）或 d:+16 位十六进制（如 d:0123456789abcdef）。`);
+      } else if (admins.length > 0 && hashes.length === 0) {
+        fail(hashesField, "已配置管理员昵称时必须至少保留 1 个头像哈希（8 位十六进制或 d:+16 位十六进制），可在私聊发 /trust 自动绑定 dHash。");
       }
-      if (admins.length > 0 && hashes.length === 0) {
-        toast("已配置管理员昵称时必须至少保留 1 个头像哈希（防止改名冒充），可在私聊发 /trust 自动绑定 dHash", "error");
-        $("#setAdminHashes").focus();
-        return;
-      }
-      const extraToolsets = parseLines($("#setExtraToolsets").value);
+      const extraField = $("#setExtraToolsets");
+      const extraToolsets = parseLines(extraField.value);
       if (extraToolsets.length > 20 || extraToolsets.some((t) => !/^[A-Za-z0-9_.-]{1,64}$/.test(t))) {
-        toast("额外工具集最多 20 个，名称只能包含字母、数字、下划线、点和连字符", "error");
-        $("#setExtraToolsets").focus();
+        fail(extraField, "额外工具集最多 20 个，每行 1 个，名称只能包含 1-64 位字母、数字、下划线、点或连字符（如 image_gen）。");
+      }
+      if (firstInvalid) {
+        focusField(firstInvalid);
         return;
       }
       if (groups.length === 0) {
@@ -1967,18 +2117,29 @@
     $("#formLimiter").addEventListener("submit", async (event) => {
       event.preventDefault();
       const form = event.currentTarget;
+      clearFormErrors(form);
       const modeEl = form.querySelector('input[name="quiet_mode"]:checked');
-      const burst = Number($("#setGrpBurst").value);
-      const perHour = Number($("#setGrpPerHour").value);
-      const daily = Number($("#setDailyQuota").value);
-      if (!Number.isInteger(burst) || !Number.isInteger(perHour) || !Number.isInteger(daily)) {
-        toast("突发容量、每小时上限与每日配额必须是整数", "error");
-        return;
-      }
-      const webQuota = Number($("#setWebQuota").value);
-      if (!Number.isInteger(webQuota)) {
-        toast("每群每日联网搜索配额必须是整数", "error");
-        $("#setWebQuota").focus();
+      const burstField = $("#setGrpBurst");
+      const perHourField = $("#setGrpPerHour");
+      const dailyField = $("#setDailyQuota");
+      const webQuotaField = $("#setWebQuota");
+      const burst = Number(burstField.value);
+      const perHour = Number(perHourField.value);
+      const daily = Number(dailyField.value);
+      const webQuota = Number(webQuotaField.value);
+      let firstInvalid = null;
+      const checkInt = (field, val, label, range) => {
+        if (!Number.isInteger(val)) {
+          setFieldError(field, `${label}必须是 ${range} 之间的整数，请去掉小数部分。`);
+          if (!firstInvalid) firstInvalid = field;
+        }
+      };
+      checkInt(burstField, burst, "单群突发容量", "1 - 100");
+      checkInt(perHourField, perHour, "单群每小时硬上限", "1 - 5000");
+      checkInt(dailyField, daily, "全局每日配额", "1 - 50000");
+      checkInt(webQuotaField, webQuota, "每群每日联网搜索配额", "0 - 10000");
+      if (firstInvalid) {
+        focusField(firstInvalid);
         return;
       }
       await submitSettingsPatch(form, {
@@ -1998,27 +2159,34 @@
       }, "防封与限流设置");
     });
 
+    $("#setThinkHi").addEventListener("input", () => clearFieldError($("#setThinkLo")));
+    $("#setMaxDelay").addEventListener("input", () => clearFieldError($("#setMinDelay")));
+
     $("#formBehavior").addEventListener("submit", async (event) => {
       event.preventDefault();
       const form = event.currentTarget;
+      clearFormErrors(form);
+      let firstInvalid = null;
+      const fail = (field, msg) => {
+        setFieldError(field, msg);
+        if (!firstInvalid) firstInvalid = field;
+      };
       const thinkLo = Number($("#setThinkLo").value);
       const thinkHi = Number($("#setThinkHi").value);
       const minD = Number($("#setMinDelay").value);
       const maxD = Number($("#setMaxDelay").value);
       const cronS = Number($("#setCronInterval").value);
       if (thinkLo > thinkHi) {
-        toast("思考最短耗时不能大于最长耗时", "error");
-        $("#setThinkLo").focus();
-        return;
+        fail($("#setThinkLo"), "思考最短耗时不能大于最长耗时，请调小最短耗时或调大最长耗时。");
       }
       if (minD > maxD) {
-        toast("最小发送延迟不能大于最大发送延迟", "error");
-        $("#setMinDelay").focus();
-        return;
+        fail($("#setMinDelay"), "最小发送延迟不能大于最大发送延迟，请调小最小延迟或调大最大延迟。");
       }
       if (cronS > 0 && cronS < 1) {
-        toast("Cron 巡检间隔需为 0（关闭）或 >= 1 秒", "error");
-        $("#setCronInterval").focus();
+        fail($("#setCronInterval"), "Cron 巡检间隔必须为 0（关闭）或不小于 1 的整数秒（例如 60）。");
+      }
+      if (firstInvalid) {
+        focusField(firstInvalid);
         return;
       }
       await submitSettingsPatch(form, {

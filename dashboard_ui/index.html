@@ -22,7 +22,7 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
     <p class="muted">微信 Agent 网关管理面板，请输入面板密码。</p>
     <label class="field">
       <span>面板密码</span>
-      <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="1024">
+      <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="1024" aria-describedby="loginError" aria-invalid="false">
     </label>
     <p id="loginError" class="form-error" role="alert"></p>
     <button id="loginSubmit" class="btn primary block" type="submit">登录</button>
@@ -240,7 +240,7 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
               <span id="gpCounter" class="muted small num"></span>
             </div>
             <label class="field"><span>画像内容（Markdown 纯文本）</span>
-              <textarea id="gpEditor" name="content" class="editor gp-editor" rows="10" maxlength="16384" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="例如：这是一个 5 人游戏群，常聊原神与黑话，不要主动提工作话题。"></textarea>
+              <textarea id="gpEditor" name="content" class="editor gp-editor" rows="10" maxlength="16384" aria-describedby="gpCounter" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="例如：这是一个 5 人游戏群，常聊原神与黑话，不要主动提工作话题。"></textarea>
             </label>
             <div class="form-actions">
               <button id="gpReload" class="btn" type="button">重新加载</button>
@@ -751,6 +751,8 @@ try{const v=localStorage.getItem("color-scheme");if(v==="light"||v==="dark")docu
   </div>
 </dialog>
 
-<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+<div id="toast" class="toast" hidden></div>
+<div id="liveStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+<div id="liveAlert" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
 </body>
 </html>
