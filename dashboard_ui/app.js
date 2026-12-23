@@ -7,6 +7,7 @@
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
+  const APP_TITLE = "哈基米 Console";
   const SECTIONS = ["overview", "archive", "models", "docs", "cron", "settings", "logs"];
   const MAX_DOC_BYTES = 262144;
   const GP_MAX_BYTES = 1500;
@@ -16,6 +17,7 @@
   const state = {
     csrf: "",
     authed: false,
+    routed: false,
     section: "overview",
     host: "",
     port: 0,
@@ -273,11 +275,13 @@
 
   function showLogin(message = "") {
     state.authed = false;
+    state.routed = false;
     state.csrf = "";
     stopTimers();
     setDrawer(false, { restoreFocus: false });
     $("#app").hidden = true;
     $("#login").hidden = false;
+    document.title = `登录 - ${APP_TITLE}`;
     $("#loginError").textContent = message;
     const pw = $("#password");
     pw.value = "";
@@ -351,6 +355,117 @@
   }
 
   // ------------------------------------------------------------------
+  // 共享选项卡列表辅助函数（WAI-ARIA Tabs Pattern）
+  // ------------------------------------------------------------------
+
+  function initTablist(tablistEl, options = {}) {
+    if (!tablistEl) return null;
+    const tabs = Array.from(tablistEl.querySelectorAll('[role="tab"]'));
+    if (!tabs.length) return null;
+
+    const {
+      getKey = (tab) => tab.id,
+      onBeforeSelect = null,
+      onSelect = null,
+      hiddenValue = "until-found",
+    } = options;
+
+    const tabPanels = tabs.map((tab) => {
+      const id = tab.getAttribute("aria-controls");
+      return id ? document.getElementById(id) : null;
+    });
+    const uniquePanels = Array.from(new Set(tabPanels.filter(Boolean)));
+    const isSinglePanel = uniquePanels.length === 1;
+    const singlePanel = isSinglePanel ? uniquePanels[0] : null;
+    let pending = false;
+
+    function getCurrentTab() {
+      return tabs.find((t) => t.getAttribute("aria-selected") === "true") || tabs[0];
+    }
+
+    function applySelection(activeTab, { focus = false } = {}) {
+      for (let i = 0; i < tabs.length; i += 1) {
+        const tab = tabs[i];
+        const on = tab === activeTab;
+        tab.setAttribute("aria-selected", String(on));
+        tab.tabIndex = on ? 0 : -1;
+        if (on) {
+          tab.scrollIntoView({ block: "nearest", inline: "nearest" });
+          if (focus) tab.focus();
+        }
+        if (!isSinglePanel && tabPanels[i]) {
+          if (on) tabPanels[i].removeAttribute("hidden");
+          else tabPanels[i].setAttribute("hidden", hiddenValue);
+        }
+      }
+      if (isSinglePanel && singlePanel && activeTab.id) {
+        singlePanel.setAttribute("aria-labelledby", activeTab.id);
+      }
+    }
+
+    async function activate(tab, { focus = false, skipBefore = false } = {}) {
+      if (!tab || pending) return false;
+      const current = getCurrentTab();
+      if (!skipBefore && typeof onBeforeSelect === "function") {
+        pending = true;
+        let allowed = true;
+        try {
+          allowed = (await onBeforeSelect(tab, current)) !== false;
+        } finally {
+          pending = false;
+        }
+        if (!allowed) {
+          if (focus && current) current.focus();
+          return false;
+        }
+      }
+      applySelection(tab, { focus });
+      if (typeof onSelect === "function") {
+        await Promise.resolve(onSelect(tab, getKey(tab))).catch(reportError);
+      }
+      return true;
+    }
+
+    tabs.forEach((tab, i) => {
+      tab.addEventListener("click", () => {
+        activate(tab, { focus: false });
+      });
+      tab.addEventListener("keydown", (event) => {
+        let idx = -1;
+        if (event.key === "ArrowRight") idx = (i + 1) % tabs.length;
+        else if (event.key === "ArrowLeft") idx = (i + tabs.length - 1) % tabs.length;
+        else if (event.key === "Home") idx = 0;
+        else if (event.key === "End") idx = tabs.length - 1;
+        if (idx === -1) return;
+        event.preventDefault();
+        activate(tabs[idx], { focus: true });
+      });
+    });
+
+    if (!isSinglePanel) {
+      tabPanels.forEach((panel, i) => {
+        if (!panel) return;
+        // 浏览器 Ctrl+F 命中隐藏 tab 面板内的设置项时自动切换并展示对应 tab
+        panel.addEventListener("beforematch", () => {
+          activate(tabs[i], { focus: false, skipBefore: true });
+        });
+      });
+    }
+
+    function selectByKey(key, { focus = false, triggerOnSelect = false } = {}) {
+      const target = tabs.find((t) => getKey(t) === key);
+      if (!target) return false;
+      applySelection(target, { focus });
+      if (triggerOnSelect && typeof onSelect === "function") {
+        Promise.resolve(onSelect(target, key)).catch(reportError);
+      }
+      return true;
+    }
+
+    return { select: selectByKey, activate };
+  }
+
+  // ------------------------------------------------------------------
   // 路由与导航
   // ------------------------------------------------------------------
 
@@ -408,21 +523,38 @@
     setDrawer(false, { restoreFocus: false });
   }
 
-  function route() {
+  function route({ focusHeading = false } = {}) {
     if (!state.authed) return;
+    const rawHash = location.hash.slice(1);
+    if (rawHash === "main" && state.routed) {
+      const main = $("#main");
+      if (main) main.focus();
+      return;
+    }
     const drawerWasOpen = $("#sidebar").classList.contains("open");
-    const shouldFocusSection = pendingNavFocus || drawerWasOpen;
+    const shouldFocusSection = focusHeading || pendingNavFocus || drawerWasOpen;
     pendingNavFocus = false;
-    let section = location.hash.slice(1);
+    let section = rawHash;
     if (!SECTIONS.includes(section)) section = "overview";
     state.section = section;
-    for (const sec of $$("section[data-section]")) sec.hidden = sec.dataset.section !== section;
+    state.routed = true;
+    let activeHeading = null;
+    for (const sec of $$("section[data-section]")) {
+      const active = sec.dataset.section === section;
+      sec.hidden = !active;
+      if (active) activeHeading = sec.querySelector("h1");
+    }
+    const headingText = activeHeading ? activeHeading.textContent.trim() : "";
+    document.title = headingText ? `${headingText} - ${APP_TITLE}` : APP_TITLE;
     for (const a of $$("[data-nav]")) {
       if (a.dataset.nav === section) a.setAttribute("aria-current", "page");
       else a.removeAttribute("aria-current");
     }
     setDrawer(false, { restoreFocus: false });
-    if (shouldFocusSection) focusActiveSection(section);
+    if (shouldFocusSection) {
+      if (activeHeading) activeHeading.focus();
+      else focusActiveSection(section);
+    }
     stopTimers();
     const loaders = {
       overview: enterOverview,
@@ -437,7 +569,16 @@
   }
 
   function setupNav() {
-    window.addEventListener("hashchange", route);
+    window.addEventListener("hashchange", () => route({ focusHeading: true }));
+    const skipLink = $(".skip-link");
+    if (skipLink) {
+      skipLink.addEventListener("click", (event) => {
+        event.preventDefault();
+        setDrawer(false, { restoreFocus: false });
+        const main = $("#main");
+        if (main) main.focus();
+      });
+    }
     mobileNavQuery.addEventListener("change", syncDrawerViewport);
     syncDrawerViewport();
     $("#navToggle").addEventListener("click", () => {
@@ -1001,13 +1142,10 @@
     $("#docSave").disabled = over || !state.doc.loaded || !docDirty();
   }
 
+  let docTablist = null;
+
   function selectDocTab(key) {
-    for (const tab of $$("#docTabs [role=tab]")) {
-      const on = tab.dataset.doc === key;
-      tab.setAttribute("aria-selected", String(on));
-      tab.tabIndex = on ? 0 : -1;
-      if (on) $("#docPanel").setAttribute("aria-labelledby", tab.id);
-    }
+    if (docTablist) docTablist.select(key);
   }
 
   async function loadDoc(key) {
@@ -1045,20 +1183,16 @@
   function setupDocs() {
     const editor = $("#docEditor");
     editor.addEventListener("input", updateDocMeta);
-    const tabs = $$("#docTabs [role=tab]");
-    tabs.forEach((tab, i) => {
-      tab.addEventListener("click", async () => {
-        if (tab.dataset.doc === state.doc.key && state.doc.loaded) return;
-        if (docDirty() && !(await confirmAction(`${DOC_NAMES[state.doc.key]} 有未保存的修改，切换后将丢弃。继续？`, "丢弃并切换"))) return;
-        loadDoc(tab.dataset.doc).catch(reportError);
-      });
-      tab.addEventListener("keydown", (event) => {
-        if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
-        event.preventDefault();
-        const next = tabs[(i + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
-        next.focus();
-        next.click();
-      });
+    docTablist = initTablist($("#docTabs"), {
+      getKey: (tab) => tab.dataset.doc,
+      onBeforeSelect: async (tab) => {
+        if (tab.dataset.doc === state.doc.key && state.doc.loaded) return false;
+        if (docDirty() && !(await confirmAction(`${DOC_NAMES[state.doc.key]} 有未保存的修改，切换后将丢弃。继续？`, "丢弃并切换"))) {
+          return false;
+        }
+        return true;
+      },
+      onSelect: (_tab, key) => loadDoc(key),
     });
     $("#docSave").addEventListener("click", saveDoc);
     $("#docReload").addEventListener("click", async () => {
@@ -1385,22 +1519,11 @@
     return String(text || "").split(/[\r\n,，]+/).map((s) => s.trim()).filter(Boolean);
   }
 
+  let settingsTablist = null;
+
   function selectSettingsTab(key, { focus = false } = {}) {
     state.settings.tab = key;
-    for (const tab of $$("#settingsTabs [role=tab]")) {
-      const on = tab.dataset.stab === key;
-      tab.setAttribute("aria-selected", String(on));
-      tab.tabIndex = on ? 0 : -1;
-      if (on) {
-        tab.scrollIntoView({ block: "nearest", inline: "nearest" });
-        if (focus) tab.focus();
-      }
-    }
-    for (const panel of $$("#sec-settings [role=tabpanel]")) {
-      const on = panel.dataset.spanel === key;
-      if (on) panel.removeAttribute("hidden");
-      else panel.setAttribute("hidden", "until-found");
-    }
+    if (settingsTablist) settingsTablist.select(key, { focus });
   }
 
   function renderSyncState(meta) {
@@ -1664,25 +1787,12 @@
     const sec = $("#sec-settings");
     setupFormValidation(sec);
 
-    const tabs = $$("#settingsTabs [role=tab]");
-    tabs.forEach((tab, i) => {
-      tab.addEventListener("click", () => selectSettingsTab(tab.dataset.stab));
-      tab.addEventListener("keydown", (event) => {
-        if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(event.key)) return;
-        event.preventDefault();
-        let idx = i;
-        if (event.key === "ArrowRight") idx = (i + 1) % tabs.length;
-        else if (event.key === "ArrowLeft") idx = (i + tabs.length - 1) % tabs.length;
-        else if (event.key === "Home") idx = 0;
-        else if (event.key === "End") idx = tabs.length - 1;
-        selectSettingsTab(tabs[idx].dataset.stab, { focus: true });
-      });
+    settingsTablist = initTablist($("#settingsTabs"), {
+      getKey: (tab) => tab.dataset.stab,
+      onSelect: (_tab, key) => {
+        state.settings.tab = key;
+      },
     });
-
-    // 浏览器 Ctrl+F 命中隐藏 tab 面板内的设置项时自动切换并展示对应 tab
-    for (const panel of $$("#sec-settings [role=tabpanel]")) {
-      panel.addEventListener("beforematch", () => selectSettingsTab(panel.dataset.spanel));
-    }
 
     $("#setReload").addEventListener("click", () => enterSettings().then(() => toast("已重新加载设置")).catch(reportError));
     $("#btnAllowAllDomains").addEventListener("click", () => {
@@ -1963,25 +2073,13 @@
   }
 
   function setupLogs() {
-    const tabs = $$("#logTabs [role=tab]");
-    tabs.forEach((tab, i) => {
-      tab.addEventListener("click", () => {
-        state.log.source = tab.dataset.log;
-        for (const t of tabs) {
-          const on = t === tab;
-          t.setAttribute("aria-selected", String(on));
-          t.tabIndex = on ? 0 : -1;
-        }
+    initTablist($("#logTabs"), {
+      getKey: (tab) => tab.dataset.log,
+      onSelect: (_tab, key) => {
+        state.log.source = key;
         $("#logView").scrollTop = $("#logView").scrollHeight;
-        loadLogs().catch(reportError);
-      });
-      tab.addEventListener("keydown", (event) => {
-        if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
-        event.preventDefault();
-        const next = tabs[(i + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
-        next.focus();
-        next.click();
-      });
+        return loadLogs();
+      },
     });
     $("#logLines").addEventListener("change", () => loadLogs().catch(reportError));
     $("#logRefresh").addEventListener("click", () => loadLogs().catch(reportError));
