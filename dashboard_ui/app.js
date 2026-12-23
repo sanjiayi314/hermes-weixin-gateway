@@ -275,6 +275,7 @@
     state.authed = false;
     state.csrf = "";
     stopTimers();
+    setDrawer(false, { restoreFocus: false });
     $("#app").hidden = true;
     $("#login").hidden = false;
     $("#loginError").textContent = message;
@@ -288,6 +289,7 @@
     $("#login").hidden = true;
     $("#app").hidden = false;
     $("#hostInfo").textContent = state.host ? `${state.host}:${state.port}` : "";
+    syncDrawerViewport();
     route();
   }
 
@@ -352,13 +354,65 @@
   // 路由与导航
   // ------------------------------------------------------------------
 
-  function setDrawer(open) {
-    $("#sidebar").classList.toggle("open", open);
-    $("#navToggle").setAttribute("aria-expanded", String(open));
+  const mobileNavQuery = window.matchMedia("(width < 768px)");
+  const FOCUSABLE_SEL = 'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
+  let pendingNavFocus = false;
+
+  function focusActiveSection(section = state.section) {
+    const sec = $(`section[data-section="${section}"]`);
+    const target = (sec && sec.querySelector("h1")) || $("#main");
+    if (target) target.focus();
+  }
+
+  function setDrawer(open, { restoreFocus = false } = {}) {
+    const sidebar = $("#sidebar");
+    const topbar = $(".topbar");
+    const main = $("#main");
+    const toggle = $("#navToggle");
+    const backdrop = $("#navBackdrop");
+    const isMobile = mobileNavQuery.matches;
+    const shouldOpen = Boolean(open) && isMobile;
+
+    sidebar.classList.toggle("open", shouldOpen);
+    toggle.setAttribute("aria-expanded", String(shouldOpen));
+    backdrop.hidden = !shouldOpen;
+
+    if (!isMobile) {
+      sidebar.removeAttribute("role");
+      sidebar.removeAttribute("aria-modal");
+      sidebar.inert = false;
+      topbar.inert = false;
+      main.inert = false;
+      return;
+    }
+
+    if (shouldOpen) {
+      sidebar.setAttribute("role", "dialog");
+      sidebar.setAttribute("aria-modal", "true");
+      sidebar.inert = false;
+      topbar.inert = true;
+      main.inert = true;
+      const target = sidebar.querySelector('[aria-current="page"]') || $("#navClose");
+      if (target) target.focus();
+    } else {
+      sidebar.removeAttribute("role");
+      sidebar.removeAttribute("aria-modal");
+      topbar.inert = false;
+      main.inert = false;
+      sidebar.inert = true;
+      if (restoreFocus) toggle.focus();
+    }
+  }
+
+  function syncDrawerViewport() {
+    setDrawer(false, { restoreFocus: false });
   }
 
   function route() {
     if (!state.authed) return;
+    const drawerWasOpen = $("#sidebar").classList.contains("open");
+    const shouldFocusSection = pendingNavFocus || drawerWasOpen;
+    pendingNavFocus = false;
     let section = location.hash.slice(1);
     if (!SECTIONS.includes(section)) section = "overview";
     state.section = section;
@@ -367,7 +421,8 @@
       if (a.dataset.nav === section) a.setAttribute("aria-current", "page");
       else a.removeAttribute("aria-current");
     }
-    setDrawer(false);
+    setDrawer(false, { restoreFocus: false });
+    if (shouldFocusSection) focusActiveSection(section);
     stopTimers();
     const loaders = {
       overview: enterOverview,
@@ -383,9 +438,50 @@
 
   function setupNav() {
     window.addEventListener("hashchange", route);
-    $("#navToggle").addEventListener("click", () => setDrawer(!$("#sidebar").classList.contains("open")));
+    mobileNavQuery.addEventListener("change", syncDrawerViewport);
+    syncDrawerViewport();
+    $("#navToggle").addEventListener("click", () => {
+      const isOpen = $("#sidebar").classList.contains("open");
+      setDrawer(!isOpen, { restoreFocus: isOpen });
+    });
+    $("#navClose").addEventListener("click", () => setDrawer(false, { restoreFocus: true }));
+    $("#navBackdrop").addEventListener("click", () => setDrawer(false, { restoreFocus: true }));
+    for (const a of $$("#sidebar [data-nav]")) {
+      a.addEventListener("click", () => {
+        const targetHash = a.getAttribute("href");
+        if (targetHash === location.hash || (a.dataset.nav === state.section && !location.hash && a.dataset.nav === "overview")) {
+          // 已经在当前路由且点击不会触发 hashchange 时，也立即关闭抽屉并将焦点移至可见分区标题
+          setDrawer(false, { restoreFocus: false });
+          focusActiveSection(a.dataset.nav);
+        } else {
+          pendingNavFocus = true;
+        }
+      });
+    }
     document.addEventListener("keydown", (event) => {
-      if (event.key === "Escape" && $("#sidebar").classList.contains("open")) setDrawer(false);
+      const sidebar = $("#sidebar");
+      if (!sidebar.classList.contains("open")) return;
+      if (document.querySelector("dialog[open]")) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setDrawer(false, { restoreFocus: true });
+        return;
+      }
+      if (event.key === "Tab" && mobileNavQuery.matches) {
+        const focusables = Array.from(sidebar.querySelectorAll(FOCUSABLE_SEL));
+        if (!focusables.length) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (event.shiftKey) {
+          if (document.activeElement === first || !sidebar.contains(document.activeElement)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (document.activeElement === last || !sidebar.contains(document.activeElement)) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
     });
   }
 

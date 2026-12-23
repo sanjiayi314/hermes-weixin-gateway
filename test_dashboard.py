@@ -1805,6 +1805,22 @@ class StaticAuditTest(unittest.TestCase):
         proc = subprocess.run([node, "--check", str(self.UI / "app.js")], capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    def test_mobile_drawer_a11y_markup_styles_and_focus_management(self) -> None:
+        html = (self.UI / "index.html").read_text(encoding="utf-8")
+        css = (self.UI / "styles.css").read_text(encoding="utf-8")
+        js = (self.UI / "app.js").read_text(encoding="utf-8")
+        self.assertRegex(html, r'<button id="navClose"[^>]*type="button"[^>]*aria-label="[^"]+"')
+        self.assertRegex(html, r'<div id="navBackdrop"[^>]*aria-hidden="true"[^>]*hidden')
+        self.assertIn("visibility: hidden;", css)
+        self.assertIn("visibility: visible;", css)
+        self.assertIn(".nav-backdrop", css)
+        self.assertIn(".nav-close", css)
+        self.assertIn('matchMedia("(width < 768px)")', js)
+        self.assertIn('setAttribute("role", "dialog")', js)
+        self.assertIn('setAttribute("aria-modal", "true")', js)
+        self.assertIn(".inert = true", js)
+        self.assertIn(".inert = false", js)
+
 
 if __name__ == "__main__":
     unittest.main()
